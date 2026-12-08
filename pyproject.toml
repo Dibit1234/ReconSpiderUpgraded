@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "reconspiderupgraded"
+dynamic = ["version"]
+description = "Crawl web targets and report exposed secrets, credentials, tokens, internal IPs and emails."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "scrapy>=2.11,<3.0",
+    "pypdf>=4.0",
+    "xlrd>=2.0",
+]
+
+[project.optional-dependencies]
+images = ["pillow>=10"]
+dev = ["pytest>=7", "pillow>=10"]
+
+[project.scripts]
+ReconSpiderUpgraded = "reconspider.cli:main"
+reconspider = "reconspider.cli:main"
+
+[tool.setuptools]
+packages = ["reconspider"]
+
+[tool.setuptools.dynamic]
+version = { attr = "reconspider.APP_VERSION" }

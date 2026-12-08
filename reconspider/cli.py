@@ -152,23 +152,28 @@ def load_targets(args, merge=True):
 # --------------------------------------------------------------------------- #
 
 
-CMD = "python ReconSpiderUpgraded.py"
+def command_name():
+    """How the user started us: the installed command or the script."""
+    base = os.path.basename(sys.argv[0] or "")
+    return "python ReconSpiderUpgraded.py" if base.lower().endswith(".py") else "ReconSpiderUpgraded"
+
 
 EXAMPLES = [
     ("Light", "quick look: a few pages, no extra requests, done in ~2 min",
-     f"{CMD} example.com --max-pages 50 --max-depth 2 --max-time 120"),
+     "example.com --max-pages 50 --max-depth 2 --max-time 120"),
     ("Medium", "normal scan: full default crawl plus exposed-file/API probes",
-     f"{CMD} https://example.com --probe -o recon-example"),
+     "https://example.com --probe -o recon-example"),
     ("Full", "everything: target list, subdomains, sourcemaps, documents and images",
-     f"{CMD} -l targets.txt -p 4 --probe --probe-sourcemaps --include-subdomains --files --files-images --max-pages 1000 --max-time 1800"),
+     "-l targets.txt -p 4 --probe --probe-sourcemaps --include-subdomains --files --files-images --max-pages 1000 --max-time 1800"),
 ]
 
 
 def examples_text(enabled=False):
+    cmd_name = command_name()
     lines = ["examples:"]
     for name, what, cmd in EXAMPLES:
         lines.append(f"  {color(name, 'bold', enabled)} - {what}")
-        lines.append(f"    {cmd}")
+        lines.append(f"    {cmd_name} {cmd}")
     lines.append("")
     lines.append("  Authenticated / through Burp: add -H 'Authorization: Bearer ...' --cookie 'session=...' --proxy http://127.0.0.1:8080")
     lines.append("  Results go to ./recon-<timestamp>/ (summary.json, report.md, findings.jsonl). Only scan targets you are authorised to test.")
@@ -271,7 +276,7 @@ def quick_help(parser):
     tty = sys.stdout.isatty()
     print(color(f"{APP_NAME} v{APP_VERSION}", "bold", tty), "- find exposed secrets, credentials, tokens, internal IPs and emails in web targets")
     print()
-    print(f"usage: {CMD} [options] TARGET [TARGET ...]   |   -l targets.txt   |   - (read stdin)")
+    print(f"usage: {command_name()} [options] TARGET [TARGET ...]   |   -l targets.txt   |   - (read stdin)")
     print()
     print(examples_text(tty))
     print()
@@ -383,6 +388,7 @@ def run(targets, opts, args, headers, out_dir):
         "DEPTH_PRIORITY": 0,
         "CLOSESPIDER_TIMEOUT": max(0, args.max_time),
         "TELNETCONSOLE_ENABLED": False,
+        "MEMUSAGE_ENABLED": False,  # needs 'resource' (POSIX) or psutil; on Windows it only printed a warning
         "LOGSTATS_INTERVAL": 0,
         "DNSCACHE_ENABLED": True,
         "REACTOR_THREADPOOL_MAXSIZE": 20,

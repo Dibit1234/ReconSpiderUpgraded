@@ -16,40 +16,62 @@ Public-by-design keys are reported as `info`, so they don't drown out real findi
 
 ## Install
 
+One step installs everything and adds a `ReconSpiderUpgraded` command (alias `reconspider`) that works from any terminal. It needs Python 3.9+ and no admin/root rights.
+
+**Windows:** double-click `setup.cmd`, or run:
+
+```powershell
+.\setup.cmd
+```
+
+**Linux / macOS / Kali / WSL:**
+
+```bash
+chmod +x setup.sh && ./setup.sh
+```
+
+Then open a new terminal and run `ReconSpiderUpgraded` to see example scans.
+
+- Requirements go into a private environment (`%LOCALAPPDATA%\ReconSpiderUpgraded` on Windows, `~/.local/share/reconspiderupgraded` elsewhere), so your system Python is left alone.
+- The install points at this folder, so a `git pull` updates the command. Run the setup again if `requirements` change.
+- `--no-images` / `-NoImages` skips Pillow. `--uninstall` / `-Uninstall` removes the command and its environment (your scan results are kept).
+
+Manual install, if you prefer:
+
 ```bash
 python -m venv .venv
 . .venv/bin/activate  # Windows: .\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -e .      # or: pip install -r requirements.txt and run python ReconSpiderUpgraded.py
 ```
 
 ExifTool is optional but recommended for `--files-images` (`sudo apt install libimage-exiftool-perl`; Kali usually ships it). Without it, built-in parsers and Pillow (if installed) cover common EXIF, including GPS.
 
 ## Usage
 
-Run it with no arguments to see these examples; `-h` lists every option.
+Run it with no arguments to see these examples; `-h` lists every option. Without the setup script, use `python ReconSpiderUpgraded.py` in place of `ReconSpiderUpgraded`.
 
 | Scan | What it does | Command |
 |---|---|---|
-| Light | A few pages, no extra requests, about 2 minutes | `python ReconSpiderUpgraded.py example.com --max-pages 50 --max-depth 2 --max-time 120` |
-| Medium | Default crawl plus exposed-file/API probes | `python ReconSpiderUpgraded.py https://example.com --probe -o recon-example` |
-| Full | Target list, subdomains, sourcemaps, documents and images | `python ReconSpiderUpgraded.py -l targets.txt -p 4 --probe --probe-sourcemaps --include-subdomains --files --files-images --max-pages 1000 --max-time 1800` |
+| Light | A few pages, no extra requests, about 2 minutes | `ReconSpiderUpgraded example.com --max-pages 50 --max-depth 2 --max-time 120` |
+| Medium | Default crawl plus exposed-file/API probes | `ReconSpiderUpgraded https://example.com --probe -o recon-example` |
+| Full | Target list, subdomains, sourcemaps, documents and images | `ReconSpiderUpgraded -l targets.txt -p 4 --probe --probe-sourcemaps --include-subdomains --files --files-images --max-pages 1000 --max-time 1800` |
 
 More examples:
 
 ```bash
-python ReconSpiderUpgraded.py https://example.com
+ReconSpiderUpgraded https://example.com
 ```
 
 ```bash
-python ReconSpiderUpgraded.py -l targets.txt -p 4
+ReconSpiderUpgraded -l targets.txt -p 4
 ```
 
 ```bash
-cat hosts.txt | python ReconSpiderUpgraded.py - --probe
+cat hosts.txt | ReconSpiderUpgraded - --probe
 ```
 
 ```bash
-python ReconSpiderUpgraded.py https://app.example.com -H "Authorization: Bearer eyJ..." --cookie "session=abc" --proxy http://127.0.0.1:8080
+ReconSpiderUpgraded https://app.example.com -H "Authorization: Bearer eyJ..." --cookie "session=abc" --proxy http://127.0.0.1:8080
 ```
 
 Target lists accept full URLs or bare `host[:port]`, one per line, with `#` comments. URLs on the same host (ignoring `www.`) are merged into one target with several start pages, so a list of 30 landing pages on one site is crawled once and each finding is reported once (`--no-merge-hosts` turns this off). Duplicates and invalid entries are dropped. For bare hosts, https is tried first and http is used as a fallback. Unreachable targets are reported and don't stall the run.

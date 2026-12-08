@@ -1,0 +1,4 @@
+# Shell scripts must keep LF (bash fails on CRLF); Windows scripts get CRLF.
+*.sh  text eol=lf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
