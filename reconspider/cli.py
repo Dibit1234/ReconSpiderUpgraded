@@ -5,6 +5,7 @@ import json
 import os
 import random
 import re
+import shutil
 import signal
 import sys
 import time
@@ -158,38 +159,131 @@ def command_name():
     return "python ReconSpiderUpgraded.py" if base.lower().endswith(".py") else "ReconSpiderUpgraded"
 
 
+BANNER = r"""
+  ____                             ____        _     _
+ |  _ \ ___  ___ ___  _ __       / ___| _ __ (_) __| | ___ _ __
+ | |_) / _ \/ __/ _ \| '_ \ _____\___ \| '_ \| |/ _` |/ _ \ '__|
+ |  _ <  __/ (_| (_) | | | |_____|___) | |_) | | (_| |  __/ |
+ |_| \_\___|\___\___/|_| |_|     |____/| .__/|_|\__,_|\___|_|
+                                        |_|"""
+
 EXAMPLES = [
     ("Light", "quick look: a few pages, no extra requests, done in ~2 min",
      "example.com --max-pages 50 --max-depth 2 --max-time 120"),
-    ("Medium", "normal scan: full default crawl plus exposed-file/API probes",
-     "https://example.com --probe -o recon-example"),
-    ("Full", "everything: target list, subdomains, sourcemaps, documents and images",
+    ("Full", "everything: target list, probes, subdomains, sourcemaps, documents and images",
      "-l targets.txt -p 4 --probe --probe-sourcemaps --include-subdomains --files --files-images --max-pages 1000 --max-time 1800"),
 ]
 
 
-def examples_text(enabled=False):
+def examples_text():
     cmd_name = command_name()
     lines = ["examples:"]
     for name, what, cmd in EXAMPLES:
-        lines.append(f"  {color(name, 'bold', enabled)} - {what}")
-        lines.append(f"    {cmd_name} {cmd}")
-    lines.append("")
-    lines.append("  Authenticated / through Burp: add -H 'Authorization: Bearer ...' --cookie 'session=...' --proxy http://127.0.0.1:8080")
-    lines.append("  Results go to ./recon-<timestamp>/ (summary.json, report.md, findings.jsonl). Only scan targets you are authorised to test.")
+        lines.append(f"  {name} - {what}")
+        lines.append(f"    $ {cmd_name} {cmd}")
+    lines += [
+        "",
+        "  Authenticated / through Burp: add -H 'Authorization: Bearer ...' --cookie 'session=...' --proxy http://127.0.0.1:8080",
+        "  Results go to ./recon-<timestamp>/ (summary.json, report.md, findings.jsonl). Only scan targets you are authorised to test.",
+    ]
     return "\n".join(lines)
 
 
-class HelpFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescriptionHelpFormatter):
-    """Show defaults and keep the examples epilog's line breaks."""
+def use_color(stream=None):
+    stream = stream or sys.stdout
+    return stream.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
+
+
+_C = {"head": "\033[1;33m", "flag": "\033[1;32m", "meta": "\033[36m", "dim": "\033[2m", "banner": "\033[1;36m",
+      "cmd": "\033[96m", "bold": "\033[1m", "reset": "\033[0m"}
+_FLAG_LINE = re.compile(r"^(\s{2,})(-\S.*?|[a-z][\w-]*(?: \.\.\.)?)(?=\s{2,}|$)(.*)$")
+_FLAG_TOKEN = re.compile(r"(?<![\w-])(--?[A-Za-z][\w-]*)")
+
+
+def colorize_help(text):
+    """ANSI-colour argparse help: banner, section headings, flags, metavars, defaults, examples."""
+    c = _C
+    out = []
+    banner_lines = {ln for ln in BANNER.split("\n") if ln.strip()}
+    for line in text.split("\n"):
+        if line in banner_lines:
+            out.append(c["banner"] + line + c["reset"])
+            continue
+        if line.startswith("usage:"):
+            out.append(c["head"] + "usage:" + c["reset"] + line[6:])
+            continue
+        if line and not line[0].isspace() and line.rstrip().endswith(":"):
+            out.append(c["head"] + line + c["reset"])  # section heading
+            continue
+        if line.startswith(f"{APP_NAME} v"):
+            out.append(c["bold"] + line + c["reset"])
+            continue
+        m = re.match(r"^(\s+)\$ (.*)$", line)
+        if m:  # example command
+            out.append(f"{m.group(1)}{c['dim']}${c['reset']} {c['cmd']}{m.group(2)}{c['reset']}")
+            continue
+        m = re.match(r"^(  )(Light|Full)( - .*)$", line)
+        if m:
+            out.append(f"{m.group(1)}{c['bold']}{m.group(2)}{c['reset']}{m.group(3)}")
+            continue
+        m = _FLAG_LINE.match(line)
+        if m and (m.group(2).startswith("-") or m.group(2) == "targets"):
+            flags = _FLAG_TOKEN.sub(lambda t: c["flag"] + t.group(1) + c["reset"], m.group(2))
+            flags = re.sub(r"(?<= )([A-Z][A-Z_]*\b|'[^']+'|\{[^}]+\})", lambda t: c["meta"] + t.group(1) + c["reset"], flags)
+            if m.group(2) == "targets":
+                flags = c["flag"] + "targets" + c["reset"]
+            line = m.group(1) + flags + m.group(3)
+        line = re.sub(r"(\(default: [^)]*\))", lambda t: c["dim"] + t.group(1) + c["reset"], line)
+        out.append(line)
+    return "\n".join(out)
+
+
+class HelpFormatter(argparse.RawDescriptionHelpFormatter):
+    """Keeps the banner/examples layout; shows a default only where it means something."""
+
+    def __init__(self, prog):
+        width = min(shutil.get_terminal_size((110, 24)).columns, 130)
+        super().__init__(prog, max_help_position=34, width=width)
+
+    def _get_help_string(self, action):
+        h = action.help or ""
+        d = action.default
+        if ("%(default)" in h or "default" in h or not action.option_strings or action.nargs == 0
+                or d in (None, False, "", [], argparse.SUPPRESS)):
+            return h  # nargs == 0: on/off switches; "(default: True)" on --no-x only confuses
+        return h + " (default: %(default)s)"
+
+
+class Parser(argparse.ArgumentParser):
+    def format_help(self):
+        # Banner and tagline first, then usage and the option groups.
+        head = f"{BANNER.lstrip(chr(10))}\n\n{APP_NAME} v{APP_VERSION} - {self.description}\n\n"
+        body = super().format_help().replace(self.description + "\n\n", "", 1)
+        return head + body
+
+    def print_help(self, file=None):
+        file = file or sys.stdout
+        text = self.format_help()
+        file.write(colorize_help(text) if use_color(file) else text)
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        msg = f"{self.prog}: error: {message}\n"
+        if use_color(sys.stderr):
+            msg = f"\033[1;31m{msg}\033[0m"
+        sys.stderr.write(msg + f"\nRun {command_name()} with no arguments (or -h) to see every option and examples.\n")
+        sys.exit(2)
 
 
 def build_parser():
-    p = argparse.ArgumentParser(
-        prog="ReconSpiderUpgraded",
-        description="Crawl one or more web targets and report client-side secrets, credentials, tokens, internal IPs and emails.",
+    extra = {"color": False} if sys.version_info >= (3, 14) else {}  # we colour it ourselves, on every Python
+    p = Parser(
+        prog=command_name(),
+        usage="%(prog)s [options] TARGET [TARGET ...]   |   -l targets.txt   |   - (read stdin)",
+        description="find exposed secrets, credentials, tokens, internal IPs and emails in web targets.",
         formatter_class=HelpFormatter,
         epilog=examples_text(),
+        **extra,
     )
     p.add_argument("targets", nargs="*", help="Target URLs or hosts (https:// assumed). Use - to read from stdin.")
     p.add_argument("-l", "--list", action="append", metavar="FILE", help="File with one target per line (# comments allowed). Repeatable. '-' = stdin.")
@@ -256,14 +350,34 @@ def build_parser():
 
     g = p.add_argument_group("optional LLM triage (post-crawl, low/medium generic findings only)")
     g.add_argument("-llm", "--llm", default="", help="OpenAI-compatible endpoint or host:port (Ollama /api/generate also supported)")
-    g.add_argument("--llm-model", default="")
-    g.add_argument("--llm-timeout", type=float, default=6.0)
+    g.add_argument("--llm-model", default="", help="Model name (required with --llm)")
+    g.add_argument("--llm-timeout", type=float, default=6.0, help="Seconds per LLM request")
     g.add_argument("--llm-max-checks", type=int, default=0, help="0 = unlimited")
     g.add_argument("--llm-validate-all", action="store_true", help="Also check high-confidence and provider findings")
     g.add_argument("--no-llm-relaxed", action="store_true", help=argparse.SUPPRESS)
     g.add_argument("--test", "--llm-debug", dest="llm_debug", action="store_true", help="Print LLM prompts/answers")
     p.add_argument("--version", action="version", version=f"{APP_NAME} {APP_VERSION}")
+    _short_metavars(p)
     return p
+
+
+_METAVARS = {"output": "DIR", "exiftool": "PATH", "cookie": "'k=v; ...'", "proxy": "URL", "user_agent": "UA",
+             "llm": "URL", "llm_model": "NAME"}
+
+
+def _short_metavars(p):
+    """N / SECS / BYTES in the help instead of MAX_PAGES, MAX_TEXT_BYTES ..."""
+    for a in p._actions:
+        if a.metavar is not None or not a.option_strings or a.nargs == 0:
+            continue
+        if a.dest in _METAVARS:
+            a.metavar = _METAVARS[a.dest]
+        elif "bytes" in a.dest:
+            a.metavar = "BYTES"
+        elif a.dest in {"max_time", "timeout", "delay", "llm_timeout"}:
+            a.metavar = "SECS"
+        elif a.type in (int, float):
+            a.metavar = "N"
 
 
 # --------------------------------------------------------------------------- #
@@ -272,15 +386,8 @@ def build_parser():
 
 
 def quick_help(parser):
-    """What a bare `ReconSpiderUpgraded.py` prints: one-line usage plus examples."""
-    tty = sys.stdout.isatty()
-    print(color(f"{APP_NAME} v{APP_VERSION}", "bold", tty), "- find exposed secrets, credentials, tokens, internal IPs and emails in web targets")
-    print()
-    print(f"usage: {command_name()} [options] TARGET [TARGET ...]   |   -l targets.txt   |   - (read stdin)")
-    print()
-    print(examples_text(tty))
-    print()
-    print("Run with -h for every option.")
+    """No arguments: the full option list plus examples (same as -h)."""
+    parser.print_help()
 
 
 def _safe_console():
@@ -291,6 +398,8 @@ def _safe_console():
             s.reconfigure(errors="replace")
         except (AttributeError, ValueError):
             pass
+    if os.name == "nt" and sys.stdout.isatty():
+        os.system("")  # switches older Windows consoles (conhost) to ANSI colour mode
 
 
 def main(argv=None):
@@ -308,7 +417,7 @@ def main(argv=None):
     except OSError as exc:
         parser.error(f"can't read target list: {exc}")
     if not targets:
-        parser.error(f"no targets given (positional, -l FILE, or - for stdin)\n\n{examples_text()}")
+        parser.error("no targets given (positional, -l FILE, or - for stdin)")
 
     headers = {}
     for h in args.header:

@@ -53,7 +53,6 @@ Run it with no arguments to see these examples; `-h` lists every option. Without
 | Scan | What it does | Command |
 |---|---|---|
 | Light | A few pages, no extra requests, about 2 minutes | `ReconSpiderUpgraded example.com --max-pages 50 --max-depth 2 --max-time 120` |
-| Medium | Default crawl plus exposed-file/API probes | `ReconSpiderUpgraded https://example.com --probe -o recon-example` |
 | Full | Target list, subdomains, sourcemaps, documents and images | `ReconSpiderUpgraded -l targets.txt -p 4 --probe --probe-sourcemaps --include-subdomains --files --files-images --max-pages 1000 --max-time 1800` |
 
 More examples:

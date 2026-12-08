@@ -362,7 +362,7 @@ def test_no_args_prints_examples(capsys):
 
     assert main([]) == 0
     out = capsys.readouterr().out
-    assert "Light" in out and "Medium" in out and "Full" in out and "--probe" in out
+    assert "Light" in out and "Full" in out and "Medium" not in out and "--max-pages" in out and "--probe" in out
 
 
 def test_shared_hosting_tenants_are_separate_sites():
