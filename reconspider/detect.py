@@ -14,6 +14,7 @@ Design goals
   per-key classification is cached.
 """
 
+import bisect
 import functools
 import html
 import ipaddress
@@ -359,7 +360,7 @@ DOC_INLINE_RE = re.compile(
 ENV_LINE_RE = re.compile(
     r"(?m)^[ \t]*(?:export[ \t]+)?(?P<key>[A-Za-z_][A-Za-z0-9_.-]{1,64})[ \t]*[=:][ \t]*(?P<q>[\"']?)(?P<val>[^\r\n#\"']{1,512}?)(?P=q)[ \t]*(?:#.*)?$"
 )
-INPUT_TAG_RE = re.compile(r"(?is)<input\b[^>]*>")
+INPUT_TAG_RE = re.compile(r"(?is)<input\b[^>]{0,2000}>")  # bounded: unclosed tags made this O(n^2)
 URL_SCHEME_BACK = re.compile(r"(?i)[a-z][a-z0-9+.-]{1,24}$")
 URL_USERINFO_FWD = re.compile(
     r"(?P<user>[^\s:@/\"'<>{}\\|^`]{1,64}):(?P<pw>[^\s@/\"'<>{}\\|^`]{1,128})@(?P<host>[A-Za-z0-9.-]{2,253}(?::\d{1,5})?)"
@@ -479,6 +480,23 @@ def repair_email_domain(domain):
     return None
 
 
+SHARED_HOST_SUFFIXES = {
+    "github.io", "gitlab.io", "bitbucket.io", "readthedocs.io", "herokuapp.com", "herokudns.com",
+    "azurewebsites.net", "cloudapp.net", "cloudapp.azure.com", "azureedge.net", "azurefd.net",
+    "azurestaticapps.net", "azure-api.net", "trafficmanager.net", "blob.core.windows.net",
+    "file.core.windows.net", "web.core.windows.net", "queue.core.windows.net", "table.core.windows.net",
+    "dfs.core.windows.net", "vercel.app", "now.sh", "netlify.app", "netlify.com", "pages.dev", "workers.dev",
+    "web.app", "firebaseapp.com", "appspot.com", "run.app", "cloudfunctions.net", "cloudfront.net",
+    "amazonaws.com", "elasticbeanstalk.com", "awsapprunner.com", "amplifyapp.com", "fastly.net",
+    "edgecompute.app", "wpengine.com", "wpenginepowered.com", "myshopify.com", "wixsite.com",
+    "squarespace.com", "blogspot.com", "wordpress.com", "onrender.com", "fly.dev", "railway.app",
+    "up.railway.app", "glitch.me", "repl.co", "replit.app", "surge.sh", "ngrok.io", "ngrok-free.app",
+    "ngrok.app", "sharepoint.com", "digitaloceanspaces.com", "ondigitalocean.app", "pythonanywhere.com",
+    "webflow.io", "framer.app", "carrd.co", "notion.site", "deno.dev", "supabase.co", "b-cdn.net",
+}
+SHARED_HOST_FULLHOST = {"amazonaws.com", "cloudfront.net", "digitaloceanspaces.com"}
+
+
 def _registrable(host):
     host = (host or "").lower().strip(".").strip("[]")
     try:
@@ -487,6 +505,14 @@ def _registrable(host):
     except ValueError:
         pass
     parts = host.split(".")
+    # Shared hosting: each tenant is its own site. Without this,
+    # victim.github.io's "site" was github.io and the crawl reached other
+    # tenants' pages, JS and files (and their hosts got seeded).
+    for n in (4, 3, 2):
+        if len(parts) > n and ".".join(parts[-n:]) in SHARED_HOST_SUFFIXES:
+            if ".".join(parts[-n:]) in SHARED_HOST_FULLHOST:
+                return host  # region/bucket labels vary: the whole host is the tenant
+            return ".".join(parts[-(n + 1):])
     if len(parts) >= 3 and parts[-2] in {"com", "net", "org", "gov", "edu", "co", "ac", "asn", "id", "ltd", "plc", "or", "ne", "go"} and len(parts[-1]) == 2:
         return ".".join(parts[-3:])
     return ".".join(parts[-2:])
@@ -530,6 +556,10 @@ class Detector:
     def scan(self, text, url="", source="html"):
         if not text:
             return []
+        if "\r" in text:
+            # CRLF (Windows/IIS-served files, Office exports) and bare CR break
+            # the line-anchored KEY=value rules: "pw=x\r" never matched.
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
         findings = []
         self._scan_once(text, url, source, findings)
         alt = decoded_variant(text)
@@ -688,6 +718,7 @@ class Detector:
             i = text.find("://", i + 3)
 
     def _scan_url_creds(self, text, url, source, findings):
+        self._scan_btoa(text, url, source, findings)
         if "://" not in text or "@" not in text:
             return
         for start, end, scheme, user, pw, host in self._iter_url_creds(text):
@@ -708,6 +739,11 @@ class Detector:
             findings.append(
                 self._mk("url_credentials", f"Credentials in {scheme}:// URL", sev, "high", whole, url, source, snippet(text, start, end), ["url_userinfo"], category="credential", extra={"username": user, "password": pw, "host": host}, pos=start)
             )
+
+    def _scan_btoa(self, text, url, source, findings):
+        # Separate from URL creds: btoa("user:pass") needs no "://" or "@".
+        if "btoa(" not in text:
+            return
         for m in BTOA_RE.finditer(text):
             if value_rejection(m.group("pw"), "password"):
                 continue
@@ -984,8 +1020,11 @@ class Detector:
             out.append(self._mk("email", "Email address", "info", "high" if on_target else "medium", e, url, source, snippet(text, start, end), [reason] + (["target_domain"] if on_target else []), category="email", extra={"on_target_domain": on_target}))
 
         i = text.find("@")
-        while i > 0:
-            nxt, prv = text[i + 1 : i + 2], text[i - 1]
+        while i >= 0:  # i == 0 ("@media ..." at the very start) must not end the scan
+            nxt, prv = text[i + 1 : i + 2], text[i - 1] if i else ""
+            if not prv:
+                i = text.find("@", i + 1)
+                continue
             if not (nxt.isalnum() and (prv.isalnum() or prv in "._%+-")):
                 i = text.find("@", i + 1)
                 continue
@@ -1032,12 +1071,17 @@ class Detector:
     def _finalize(self, findings):
         """Dedupe within one document and apply cross-finding rules."""
         # 1. Username findings survive only when paired with a credential nearby.
-        cred_pos = [f.get("_pos") for f in findings if f["category"] in {"credential", "secret"} and f.get("_pos") is not None]
+        cred_pos = sorted(f.get("_pos") for f in findings if f["category"] in {"credential", "secret"} and f.get("_pos") is not None)
+
+        def near_cred(p):  # nearest credential via bisect: O(log n), not O(n) per username
+            k = bisect.bisect_left(cred_pos, p)
+            return any(0 <= j < len(cred_pos) and abs(cred_pos[j] - p) <= 300 for j in (k - 1, k))
+
         kept = []
         for f in findings:
             if f["rule"] == "username":
                 p = f.get("_pos")
-                if p is None or not any(abs(p - c) <= 300 for c in cred_pos):
+                if p is None or not near_cred(p):
                     self.rejections["username:unpaired"] += 1
                     continue
                 f["reasons"].append("paired_with_credential")

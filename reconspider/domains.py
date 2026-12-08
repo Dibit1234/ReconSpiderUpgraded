@@ -43,6 +43,31 @@ def _one_edit(a, b):
     return a[i:] == b[i + 1 :]
 
 
+def _near_pairs(labels):
+    """Sorted (a, b) pairs one edit apart, without comparing every pair.
+
+    Every one-edit pair shares a key in the deletion neighbourhood (the label
+    itself plus each single-character deletion): insert/delete, substitute and
+    adjacent transpose all do. So only labels sharing a key are compared,
+    which keeps thousands of external domains fast instead of O(n^2).
+    """
+    buckets = defaultdict(set)
+    for lab in labels:
+        buckets[lab].add(lab)
+        for i in range(len(lab)):
+            buckets[lab[:i] + lab[i + 1:]].add(lab)
+    pairs = set()
+    for group in buckets.values():
+        if len(group) < 2:
+            continue
+        g = sorted(group)
+        for i, a in enumerate(g):
+            for b in g[i + 1:]:
+                if (a, b) not in pairs and _one_edit(a, b):
+                    pairs.add((a, b))
+    return sorted(pairs)
+
+
 def domain_usage(results):
     """registrable domain -> {"count": n, "kinds": set, "where": [urls], "targets": set}"""
     use = defaultdict(lambda: {"count": 0, "kinds": set(), "where": [], "targets": set()})
@@ -81,38 +106,34 @@ def lookalike_findings(results):
             by_suffix[suffix].append(label)
     out = []
     for suffix, labels in by_suffix.items():
-        labels = sorted(set(labels))
-        for i, a in enumerate(labels):
-            for b in labels[i + 1 :]:
-                if not _one_edit(a, b):
-                    continue
-                da, db = f"{a}.{suffix}", f"{b}.{suffix}"
-                ua, ub = use[da], use[db]
-                # The rarer one is the suspect; the other must be clearly established.
-                sus, legit = (da, db) if (ua["count"], "target" in ua["kinds"]) < (ub["count"], "target" in ub["kinds"]) else (db, da)
-                us, ul = use[sus], use[legit]
-                # Suspect must be rare relative to the established domain, which
-                # is a target itself or used clearly more often.
-                if "target" in us["kinds"] or not ("target" in ul["kinds"] or ul["count"] >= max(2, 2 * us["count"])):
-                    continue
-                kinds = sorted(us["kinds"])
-                sev = "medium" if us["kinds"] & {"email", "script", "form"} else "low"
-                out.append({
-                    "rule": "lookalike_domain",
-                    "title": f"Possible typo of {legit} in site content",
-                    "category": "exposure",
-                    "severity": sev,
-                    "confidence": "medium",
-                    "value": sus,
-                    "url": (us["where"] or [""])[0],
-                    "source": "analysis",
-                    "context": f"{sus} used {us['count']}x ({', '.join(kinds)}); {legit} used {ul['count']}x",
-                    "reasons": ["one_edit_from_established_domain"],
-                    "extra": {"likely_intended": legit, "used_as": kinds, "seen_on": us["where"], "targets": sorted(us["targets"])},
-                    "note": "If the typo domain is unregistered or owned by someone else, mail or visitors sent to it are lost or intercepted. Check its registration (whois) and DNS.",
-                    "target": sorted(us["targets"])[0],
-                    "targets": sorted(us["targets"]),
-                })
+        for a, b in _near_pairs(sorted(set(labels))):
+            da, db = f"{a}.{suffix}", f"{b}.{suffix}"
+            ua, ub = use[da], use[db]
+            # The rarer one is the suspect; the other must be clearly established.
+            sus, legit = (da, db) if (ua["count"], "target" in ua["kinds"]) < (ub["count"], "target" in ub["kinds"]) else (db, da)
+            us, ul = use[sus], use[legit]
+            # Suspect must be rare relative to the established domain, which
+            # is a target itself or used clearly more often.
+            if "target" in us["kinds"] or not ("target" in ul["kinds"] or ul["count"] >= max(2, 2 * us["count"])):
+                continue
+            kinds = sorted(us["kinds"])
+            sev = "medium" if us["kinds"] & {"email", "script", "form"} else "low"
+            out.append({
+                "rule": "lookalike_domain",
+                "title": f"Possible typo of {legit} in site content",
+                "category": "exposure",
+                "severity": sev,
+                "confidence": "medium",
+                "value": sus,
+                "url": (us["where"] or [""])[0],
+                "source": "analysis",
+                "context": f"{sus} used {us['count']}x ({', '.join(kinds)}); {legit} used {ul['count']}x",
+                "reasons": ["one_edit_from_established_domain"],
+                "extra": {"likely_intended": legit, "used_as": kinds, "seen_on": us["where"], "targets": sorted(us["targets"])},
+                "note": "If the typo domain is unregistered or owned by someone else, mail or visitors sent to it are lost or intercepted. Check its registration (whois) and DNS.",
+                "target": sorted(us["targets"])[0],
+                "targets": sorted(us["targets"]),
+            })
     return out
 
 

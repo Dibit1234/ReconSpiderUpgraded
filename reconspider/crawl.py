@@ -66,10 +66,8 @@ ENDPOINT_RE = re.compile(
     r"""["'`]((?:https?://[A-Za-z0-9.-]+)?/(?:api|apis|v\d{1,2}|graphql|gql|rest|internal|private|admin|auth|oauth2?|services?|rpc|ajax|backend|gateway)(?:/[A-Za-z0-9_.{}:$~@%+-]*){0,12})["'`]"""
 )
 SOURCEMAP_RE = re.compile(r"(?m)^[ \t]*[/@#*]{1,3}\s*[#@]\s*sourceMappingURL=(\S+?)\s*(?:\*/)?\s*$")
-SCRIPT_BLOCK_RE = re.compile(r"(?is)(<script\b[^>]*>)(.*?)(</script\s*>)")
-COMMENT_RE = re.compile(r"(?s)<!--(.*?)-->")
 META_REFRESH_RE = re.compile(r"(?i)<meta[^>]+http-equiv=[\"']?refresh[^>]+content=[\"'][^\"']*url=([^\"'>]+)")
-SITEMAP_LOC_RE = re.compile(r"(?is)<loc>\s*(.*?)\s*</loc>")
+SITEMAP_LOC_RE = re.compile(r"(?i)<loc>\s*([^<]*?)\s*</loc>")  # [^<]: an unclosed <loc> no longer rescans to EOF
 
 PAGE_ABS_URL_RE = re.compile(r"""["'`](https?://[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?::\d{2,5})?(?:/[^\s"'`<>\\]{0,300})?)["'`]""")
 JS_NAV_RE = re.compile(r"""(?:location(?:\.href)?\s*=|location\.(?:assign|replace)\(|window\.open\(|navigate\(|router\.push\(|href\s*:)\s*["'`](/[^"'`\s<>]{1,200})["'`]""")
@@ -93,8 +91,56 @@ CONFIG_ENDPOINT_RE = re.compile(r"(?i)(?:config|settings|env(?:ironment)?|bootst
 def _json(text):
     try:
         return json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):  # deeply nested JSON from a hostile server
         return None
+
+
+def safe_urljoin(base, url):
+    """urljoin that returns "" for malformed URLs ("http://[server]:8080/")
+    instead of raising and killing the rest of the page's link extraction."""
+    try:
+        return urljoin(base, url)
+    except ValueError:
+        return ""
+
+
+def _never_raise(fn):
+    """Request builders return None on malformed URLs (bad port/IPv6 host)."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(self, *a, **kw):
+        try:
+            return fn(self, *a, **kw)
+        except ValueError:
+            self.stats["skipped_bad_url"] = self.stats.get("skipped_bad_url", 0) + 1
+            return None
+    return wrapper
+
+
+def iter_blocks(text, open_tag, close_tag, limit=None):
+    """Yield (start, open_end, close_start, end) for <open ...>...</close> blocks.
+
+    str.find based: an unclosed block ends the scan instead of making the
+    regex engine rescan to the end of the document for every opener (O(n^2)).
+    """
+    low = text.lower() if limit is None else text[:limit].lower()
+    i = 0
+    while True:
+        s = low.find(open_tag, i)
+        if s < 0:
+            return
+        oe = low.find(">", s) if open_tag != "<!--" else s + 3
+        if oe < 0:
+            return
+        c = low.find(close_tag, oe + 1)
+        if c < 0:
+            return
+        e = low.find(">", c) if close_tag != "-->" else c + 2
+        if e < 0:
+            return
+        yield s, oe + 1, c, e + 1
+        i = e + 1
 
 
 def _env_ok(t, b, html):
@@ -345,7 +391,7 @@ class TargetSpider(scrapy.Spider):
             yield r
 
     def start_requests(self):
-        yield scrapy.Request(self.target, callback=self.parse_page, errback=self.on_start_error, priority=1000, meta={"depth": 0, "start": True}, dont_filter=True)
+        yield scrapy.Request(self.target, callback=self.parse_page, errback=self.on_start_error, priority=1000, meta={"depth": 0, "start": True, "download_maxsize": self.o.max_text_bytes}, dont_filter=True)
         if not self.scheme_assumed:
             yield from self.seed_requests()
 
@@ -363,7 +409,7 @@ class TargetSpider(scrapy.Spider):
             self.stats["pages_scheduled"] += 1
             yield scrapy.Request(url, callback=self.parse_page, errback=self.on_error, priority=950, meta={"depth": 0, "download_maxsize": self.o.max_text_bytes})
         if self.o.seed:
-            yield scrapy.Request(base + "/robots.txt", callback=self.parse_robots, errback=self.on_error, priority=900, meta={"depth": 1, "dont_redirect": False})
+            yield scrapy.Request(base + "/robots.txt", callback=self.parse_robots, errback=self.on_error, priority=900, meta={"depth": 1, "dont_redirect": False, "download_maxsize": self.o.max_text_bytes})
             for sm in ("/sitemap.xml", "/sitemap_index.xml", "/sitemap-index.xml", "/wp-sitemap.xml", "/sitemap.xml.gz"):
                 r = self.sitemap_request(base + sm, 0)
                 if r:
@@ -375,7 +421,7 @@ class TargetSpider(scrapy.Spider):
                     yield r
         if self.o.probe:
             rnd = "".join(random.choices(string.ascii_lowercase, k=14))
-            yield scrapy.Request(f"{base}/{rnd}.env", callback=self.parse_baseline, errback=self.on_error, priority=950, dont_filter=True, meta={"depth": 1, "base": base, "handle_httpstatus_all": True})
+            yield scrapy.Request(f"{base}/{rnd}.env", callback=self.parse_baseline, errback=self.on_error, priority=950, dont_filter=True, meta={"depth": 1, "base": base, "handle_httpstatus_all": True, "download_maxsize": self.o.max_text_bytes})
 
     # ---------------------------------------------------------------- recording
     def record(self, findings):
@@ -419,19 +465,29 @@ class TargetSpider(scrapy.Spider):
 
     def on_start_error(self, failure):
         """https was assumed for a bare host and failed: fall back to http."""
+        from scrapy.spidermiddlewares.httperror import HttpError
+
         self.stats["errors"] += 1
         self.start_error = failure.getErrorMessage()[:200]
         req = failure.request
+        if failure.check(HttpError):
+            # https answered (403 WAF / 404 / 503): the site speaks https. Keep
+            # it and seed normally; http would 301 back and kill every probe.
+            if self.scheme_assumed:
+                self.scheme_assumed = False
+                yield from self.seed_requests()
+            return
         if self.scheme_assumed and req.url.startswith("https://"):
             self.scheme_assumed = False
             self.target = "http://" + req.url[len("https://") :]
             self.scope = Scope(self.target, include_subdomains=self.o.include_subdomains)
-            yield scrapy.Request(self.target, callback=self.parse_page, errback=self.on_start_error, priority=1000, meta={"depth": 0, "start": True}, dont_filter=True)
+            yield scrapy.Request(self.target, callback=self.parse_page, errback=self.on_start_error, priority=1000, meta={"depth": 0, "start": True, "download_maxsize": self.o.max_text_bytes}, dont_filter=True)
             yield from self.seed_requests()
 
     # ---------------------------------------------------------------- scheduling
+    @_never_raise
     def page_request(self, url, response, priority=0, source="link"):
-        if not url or not url.startswith(("http://", "https://")):
+        if not url or not url[:8].lower().startswith(("http://", "https://")):
             return None
         url = url.split("#", 1)[0]
         p = urlparse(url)
@@ -448,6 +504,11 @@ class TargetSpider(scrapy.Spider):
             return None
         if ASSET_EXT_RE.search(path_l):
             return self.asset_request(url, "json" if path_l.endswith(".json") else "js")
+        if self.stats["pages_scheduled"] >= self.o.max_pages:
+            # Checked before normalize/template work: a 50k-URL sitemap after
+            # the budget is spent no longer costs seconds of reactor time.
+            self.stats["skipped_budget"] += 1
+            return None
         if UNSAFE_PATH_RE.search(url):
             self.stats["skipped_unsafe"] += 1
             return None
@@ -476,6 +537,7 @@ class TargetSpider(scrapy.Spider):
         prio = priority + (20 if n == 0 else 0)
         return scrapy.Request(url, callback=self.parse_page, errback=self.on_error, priority=prio, meta={"download_maxsize": self.o.max_text_bytes})
 
+    @_never_raise
     def asset_request(self, url, kind, callback=None, priority=50):
         url = url.split("#", 1)[0]
         p = urlparse(url)
@@ -533,18 +595,22 @@ class TargetSpider(scrapy.Spider):
         text = response.text
 
         # 1. inline scripts: scan each unique block once (layouts repeat them)
-        def _strip(m):
-            code = m.group(2)
+        yield_list = []
+        parts, last = [], 0
+        for s, oe, c, e in iter_blocks(text, "<script", "</script"):
+            if text[s + 7 : s + 8].isalnum():  # <scripts>, <scripting>: not a script tag
+                continue
+            code = text[oe:c]
             if code.strip():
                 sh = sha1(code)
                 if sh not in self.seen_scripts:
                     self.seen_scripts.add(sh)
                     self.scan(code, response.url, "inline_js")
                     yield_list.extend(self.discover_in_js(code, response.url))
-            return m.group(1) + m.group(3)
-
-        yield_list = []
-        remainder = SCRIPT_BLOCK_RE.sub(_strip, text)
+            parts.append(text[last:oe])  # keep the tags, drop the code
+            last = c
+        parts.append(text[last:])
+        remainder = "".join(parts)
 
         # 2. HTML remainder: only lines not seen on earlier pages (header/footer/nav dedupe)
         fresh = []
@@ -561,8 +627,8 @@ class TargetSpider(scrapy.Spider):
             self.scan("\n".join(fresh), response.url, "html")
 
         if self.o.include_comments:
-            for c in COMMENT_RE.findall(remainder):
-                c = c.strip()
+            for s, oe, cs, e in iter_blocks(remainder, "<!--", "-->"):
+                c = remainder[oe:cs].strip()
                 if c and len(self.comments) < 2000:
                     self.comments.add(c[:500])
 
@@ -586,7 +652,7 @@ class TargetSpider(scrapy.Spider):
         hrefs += [m.group(1) for m in JS_NAV_RE.finditer(text)]
         for kind, vals in (("link", anchors), ("iframe", frames), ("form", forms)):
             for v in vals:
-                self.note_host(response.urljoin(v.strip()), kind)
+                self.note_host(self._join(response, v.strip()), kind)
 
         for bid in NEXT_BUILD_ID_RE.findall(text)[:2]:
             if bid not in self.next_build_ids and "/_next/" in text:
@@ -601,17 +667,17 @@ class TargetSpider(scrapy.Spider):
             for part in img.split(","):  # srcset: "a.jpg 1x, b.jpg 2x"
                 u = part.strip().split(" ", 1)[0]
                 if u and not u.startswith("data:"):
-                    r = self.file_request(response.urljoin(u), "image")
+                    r = self.file_request(self._join(response, u), "image")
                     if r:
                         yield r
         if self.o.files:
             for m in FILE_PATH_RE.finditer(text):
-                r = self.file_request(response.urljoin(m.group(1)), "doc")
+                r = self.file_request(self._join(response, m.group(1)), "doc")
                 if r:
                     yield r
 
         for src in scripts:
-            url = response.urljoin(src.strip())
+            url = self._join(response, src.strip())
             self.note_host(url, "script")
             self.js_files.add(url)
             r = self.asset_request(url, "js")
@@ -619,7 +685,7 @@ class TargetSpider(scrapy.Spider):
                 yield r
         for el in link_rel:
             rel = (el.attrib.get("rel") or "").lower()
-            href = response.urljoin(el.attrib.get("href", "").strip())
+            href = self._join(response, el.attrib.get("href", "").strip())
             as_ = (el.attrib.get("as") or "").lower()
             if "modulepreload" in rel or ("preload" in rel and as_ == "script"):
                 self.js_files.add(href)
@@ -643,7 +709,7 @@ class TargetSpider(scrapy.Spider):
             if href.startswith("mailto:"):
                 self.record(self.det.scan(href, response.url, "html"))
                 continue
-            r = self.page_request(response.urljoin(href), response, priority=-depth * 10)
+            r = self.page_request(self._join(response, href), response, priority=-depth * 10)
             if r:
                 yield r
         yield from self.drain_subdomain_seeds()
@@ -667,12 +733,20 @@ class TargetSpider(scrapy.Spider):
         return f"{parent}/{{var}}?{q}"
 
     # ---------------------------------------------------------------- hosts
+    @staticmethod
+    def _join(response, href):
+        try:
+            return response.urljoin(href)  # honours <base href>
+        except ValueError:
+            return ""
+
     def note_host(self, url, kind):
         """Track every host the site references (inventory, lookalike and
         dangling-domain checks) and queue newly seen subdomains."""
         try:
             p = urlparse(url)
             host = (p.hostname or "").lower().rstrip(".")
+            p.port  # noqa: B018 - raises on "host:99999"
         except ValueError:
             return
         if not host or "." not in host or p.scheme not in {"http", "https", ""}:
@@ -732,7 +806,7 @@ class TargetSpider(scrapy.Spider):
                 if smap.startswith("data:"):
                     yield from self._inline_sourcemap(smap, response.url)
                 else:
-                    r = self.asset_request(urljoin(response.url, smap), "map", priority=40)
+                    r = self.asset_request(safe_urljoin(response.url, smap), "map", priority=40)
                     if r:
                         yield r
             elif self.o.probe_sourcemaps and kind == "js" and not is_vendor(response.url):
@@ -765,7 +839,7 @@ class TargetSpider(scrapy.Spider):
         if self.o.files:
             for m in FILE_PATH_RE.finditer(text):
                 p = m.group(1)
-                r = self.file_request(urljoin(origin + "/", p) if p.startswith("/") and not p.startswith("//") else urljoin(base_url, p), "doc")
+                r = self.file_request(safe_urljoin(origin + "/", p) if p.startswith("/") and not p.startswith("//") else safe_urljoin(base_url, p), "doc")
                 if r:
                     out.append(r)
         # Absolute URLs: inventory every host; same-site pages get crawled
@@ -774,8 +848,12 @@ class TargetSpider(scrapy.Spider):
             for m in PAGE_ABS_URL_RE.finditer(text):
                 u = m.group(1)
                 self.note_host(u, "js_ref")
-                p = urlparse(u)
-                if n_pages < 50 and self.scope.page_ok(p.hostname, p.port, p.scheme) and not ASSET_EXT_RE.search(p.path) and "${" not in u and "{" not in p.path:
+                try:
+                    p = urlparse(u)
+                    port = p.port
+                except ValueError:
+                    continue
+                if n_pages < 50 and self.scope.page_ok(p.hostname, port, p.scheme) and not ASSET_EXT_RE.search(p.path) and "${" not in u and "{" not in p.path:
                     r = self.page_request(u, None, priority=-30, source="js")
                     if r:
                         n_pages += 1
@@ -789,13 +867,13 @@ class TargetSpider(scrapy.Spider):
             if "/" not in path and not re.search(r"[.-][0-9a-f]{6,}\.m?js$", fname):
                 continue
             if path.startswith(("//", "http://", "https://")):
-                url = urljoin(base_url, path)
+                url = safe_urljoin(base_url, path)
             elif path.startswith("/"):
                 url = origin + path
             elif path.startswith("static/") and "/_next/" in base.path:
                 url = origin + "/_next/" + path
             else:
-                url = urljoin(base_url, path)
+                url = safe_urljoin(base_url, path)
             kind = "map" if path.endswith(".map") else "json" if path.endswith(".json") else "js"
             r = self.asset_request(url, kind, priority=45)
             if r:
@@ -807,7 +885,7 @@ class TargetSpider(scrapy.Spider):
         pm = WEBPACK_PUBLIC_PATH_RE.search(text)
         public = pm.group(1) if pm else "/"
         if public.startswith(("http://", "https://", "//")):
-            root = urljoin(base_url, public)
+            root = safe_urljoin(base_url, public)
         elif public.startswith("/"):
             root = origin + public
         elif public in ("", "auto", "./"):
@@ -830,7 +908,7 @@ class TargetSpider(scrapy.Spider):
             elif prefix.startswith(("static/", "_next/")) and public in ("", "auto", "./"):
                 stem = origin + "/" + ("_next/" if "/_next/" in base_url and prefix.startswith("static/") else "") + prefix
             else:
-                stem = urljoin(root, prefix)
+                stem = safe_urljoin(root, prefix)
             for cid, h in pairs[:400]:
                 url = f"{stem}{names.get(cid, cid)}{sep}{h}{suffix}"
                 self.js_files.add(url)
@@ -871,7 +949,7 @@ class TargetSpider(scrapy.Spider):
         for f in sorted(files)[:800]:
             if not f.endswith((".js", ".mjs", ".json", ".map")):
                 continue
-            url = urljoin(origin + "/", f.lstrip("./")) if not f.startswith("http") else f
+            url = safe_urljoin(origin + "/", f.lstrip("./")) if not f.startswith("http") else f
             self.js_files.add(url)
             r = self.asset_request(url, "map" if f.endswith(".map") else "js", priority=44)
             if r:
@@ -906,7 +984,7 @@ class TargetSpider(scrapy.Spider):
     def _scan_sourcemap_json(self, raw, map_url):
         try:
             data = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             return
         if not isinstance(data, dict):
             return
@@ -923,9 +1001,10 @@ class TargetSpider(scrapy.Spider):
                 continue
             self.seen_scripts.add(h)
             self.scan(content, f"{map_url}#{name}", "sourcemap")
-            if len(self.endpoints) < 3000:
-                for m in ENDPOINT_RE.finditer(content):
-                    self.endpoints.add(m.group(1)[:300])
+            for m in ENDPOINT_RE.finditer(content):
+                if len(self.endpoints) >= 3000:
+                    break
+                self.endpoints.add(m.group(1)[:300])
         return
         yield  # pragma: no cover - make this a generator
 
@@ -940,7 +1019,7 @@ class TargetSpider(scrapy.Spider):
             line = line.split("#", 1)[0].strip()
             low = line.lower()
             if low.startswith("sitemap:"):
-                r = self.sitemap_request(urljoin(response.url, line.split(":", 1)[1].strip()), 0)
+                r = self.sitemap_request(safe_urljoin(response.url, line.split(":", 1)[1].strip()), 0)
                 if r:
                     yield r
             elif low.startswith(("disallow:", "allow:")):
@@ -951,6 +1030,7 @@ class TargetSpider(scrapy.Spider):
                     if r:
                         yield r
 
+    @_never_raise
     def sitemap_request(self, url, level):
         if not url.startswith(("http://", "https://")) or url in self.seen_sitemaps or len(self.seen_sitemaps) >= 60:
             return None
@@ -964,12 +1044,15 @@ class TargetSpider(scrapy.Spider):
             return
         body = response.body
         if response.url.endswith(".gz") or body[:2] == b"\x1f\x8b":
-            import gzip
+            import zlib
 
             try:
-                body = gzip.decompress(body)
-            except OSError:
+                d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                body = d.decompress(body, 60_000_000)  # cap: a .gz bomb can't exhaust memory
+            except zlib.error:
                 return
+            if d.unconsumed_tail:
+                self.stats["sitemap_too_large"] = self.stats.get("sitemap_too_large", 0) + 1
         text = body.decode("utf-8", "ignore")
         if "<urlset" not in text and "<sitemapindex" not in text:
             return
@@ -986,6 +1069,8 @@ class TargetSpider(scrapy.Spider):
                     yield r
             return
         for loc in locs:
+            if self.stats["pages_scheduled"] >= self.o.max_pages:
+                break
             self.stats["sitemap_urls"] += 1
             r = self.page_request(loc.strip(), response, priority=-40, source="sitemap")
             if r:
@@ -1080,6 +1165,7 @@ class TargetSpider(scrapy.Spider):
 
     # ---------------------------------------------------------------- status
     # ---------------------------------------------------------------- files
+    @_never_raise
     def file_request(self, url, cls):
         """Schedule a document/image download for offline analysis."""
         url = url.split("#", 1)[0]

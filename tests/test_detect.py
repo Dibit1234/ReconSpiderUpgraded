@@ -324,3 +324,76 @@ def test_template_collapse_for_product_slugs_and_wide_folders():
     sp = _spider()
     tpls = {sp.adaptive_template(template_of(f"https://acme.com/category/name{i}x")) for i in range(40)}
     assert "acme.com/category/{var}?" in tpls and len(tpls) == 26
+
+
+# ---------------------------------------------------------------- regressions (v4.3)
+def test_crlf_text_still_detected():
+    lf = "deploy notes\nDB_PASSWORD=pr0d-Mysql-4471\nnext"
+    for text in (lf, lf.replace("\n", "\r\n"), lf.replace("\n", "\r")):
+        assert any(f["value"] == "pr0d-Mysql-4471" for f in scan(text, source="document")), repr(text[:20])
+
+
+def test_redacted_short_secrets_not_merged():
+    from reconspider.output import merge_across_targets, prepare
+
+    base = {"rule": "generic_password", "category": "credential", "severity": "high", "confidence": "high", "title": "t", "url": "u"}
+    raw = [dict(base, value=v) for v in ("Hunter-22a", "Hunter-22b", "Hunter-22c")]
+    rows = merge_across_targets([{"target": "t", "findings": prepare(raw, do_redact=True)}])
+    assert len(rows) == 3 and all(r["value"] == "****" for r in rows)
+
+
+def test_markdown_value_cannot_break_table():
+    from reconspider.output import _md_code
+
+    cell = _md_code("a\rb|c`d\ne")
+    assert "\r" not in cell and "\n" not in cell and r"\|" in cell and cell.startswith("``")
+
+
+def test_lookalike_pairs_match_bruteforce():
+    from reconspider.domains import _near_pairs, _one_edit
+
+    labels = sorted({"reallifecover", "realifecover", "reallifecvoer", "reallifecovers", "reallifecovex", "acmecorp", "acmecrop", "acme-corp", "unrelated"})
+    brute = sorted((a, b) for i, a in enumerate(labels) for b in labels[i + 1:] if _one_edit(a, b))
+    assert _near_pairs(labels) == brute and len(brute) >= 5
+
+
+def test_no_args_prints_examples(capsys):
+    from reconspider.cli import main
+
+    assert main([]) == 0
+    out = capsys.readouterr().out
+    assert "Light" in out and "Medium" in out and "Full" in out and "--probe" in out
+
+
+def test_shared_hosting_tenants_are_separate_sites():
+    from reconspider.crawl import Scope
+
+    s = Scope("https://victim.github.io/", include_subdomains=True)
+    assert s.asset_ok("victim.github.io") and not s.asset_ok("attacker.github.io") and not s.page_ok("attacker.github.io")
+    assert Scope("https://shop.acme.com.au/").site == "acme.com.au"
+
+
+def test_auth_headers_only_sent_to_target_site():
+    from types import SimpleNamespace
+
+    import scrapy
+    from scrapy.settings import Settings
+
+    from reconspider.cli import RequestDecorator
+    from reconspider.crawl import Scope
+
+    mw = RequestDecorator(Settings({"RS_HEADERS": {"Authorization": "Bearer t0k"}, "RS_COOKIE": "session=abc"}))
+    spider = SimpleNamespace(scope=Scope("https://app.acme.com/"))
+    on = scrapy.Request("https://api.acme.com/x")
+    off = scrapy.Request("https://cdn.other.net/file.pdf", headers={"Cookie": "session=abc"})
+    mw.process_request(on, spider)
+    mw.process_request(off, spider)
+    assert on.headers.get("Authorization") == b"Bearer t0k" and on.headers.get("Cookie") == b"session=abc"
+    assert off.headers.get("Authorization") is None and off.headers.get("Cookie") is None
+
+
+def test_malformed_links_do_not_stop_extraction():
+    from reconspider.crawl import safe_urljoin
+
+    assert safe_urljoin("https://a.com/", "http://[server]:8080/x") == ""
+    assert safe_urljoin("https://a.com/b/", "c") == "https://a.com/b/c"

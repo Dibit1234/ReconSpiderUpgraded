@@ -97,6 +97,8 @@ def test_pptx_notes_and_rtf_svg_png(corpus):
     assert truth["secrets"]["demo_pw"] in ex(os.path.join(d, "deck.pptx"))["text"]
     svg = ex(os.path.join(d, "logo.svg"))
     assert "dwilliams" in svg["meta"]["SVG:export-filename"]
+    if not os.path.exists(os.path.join(d, "logo.png")):
+        pytest.skip("Pillow not installed: image fixtures not built")
     png = ex(os.path.join(d, "logo.png"))
     assert png["meta"]["PNG:Author"] == "Dana Williams" and "acme-design" in png["meta"]["PNG:Comment"]
 
@@ -230,9 +232,13 @@ def test_sandbox_cannot_write_files(tmp_path, monkeypatch):
 
 def test_old_exiftool_refused(tmp_path):
     for ver, ok in (("12.10", False), ("12.37", False), ("12.38", True), ("13.64", True)):
-        fake = tmp_path / f"exiftool-{ver}"
-        fake.write_text(f"#!/bin/sh\necho {ver}\n")
-        fake.chmod(0o700)
+        if os.name == "nt":  # no shebangs on Windows: a batch file stands in
+            fake = tmp_path / f"exiftool-{ver}.bat"
+            fake.write_text(f"@echo {ver}\n")
+        else:
+            fake = tmp_path / f"exiftool-{ver}"
+            fake.write_text(f"#!/bin/sh\necho {ver}\n")
+            fake.chmod(0o700)
         exe, msg = F.find_exiftool(str(fake))
         assert (exe is not None) == ok, msg
 
@@ -267,7 +273,8 @@ def test_download_gate_and_quarantine(tmp_path):
     assert sp.stats["files_rejected_type"] == 2 and sp.stats["files_rejected_html"] == 1 and sp.stats["files_saved"] == 1 and sp.stats["files_duplicate"] == 1
     saved = sp.downloads[0]
     assert saved["path"].endswith(".docx.quarantine") and "report" not in os.path.basename(saved["path"])
-    assert oct(os.stat(saved["path"]).st_mode & 0o777) == "0o600"
+    if os.name == "posix":  # Windows only has a read-only bit
+        assert oct(os.stat(saved["path"]).st_mode & 0o777) == "0o600"
     assert saved["urls"] == ["https://acme.com/a/report.docx", "https://acme.com/b/same.docx"]
 
 

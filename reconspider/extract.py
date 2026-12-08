@@ -55,8 +55,8 @@ def sniff(data):
             return "executable:" + kind
     if head.startswith(b"%PDF"):
         return "pdf"
-    if b"%PDF-" in data[:1024]:
-        return "pdf"  # junk before header is legal
+    if b"%PDF-" in data[:1024] and (b"obj" in data[:65536] or b"%%EOF" in data[-2048:]):
+        return "pdf"  # junk before header is legal; but HTML/.env merely mentioning "%PDF-" is not a PDF
     if head.startswith(b"PK\x03\x04") or head.startswith(b"PK\x05\x06"):
         return _sniff_zip(data)
     if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
@@ -234,10 +234,13 @@ class Result:
         self.flags = []
         self.members = []
         self.errors = []
+        self._len = 0  # running total: summing self.text on every call was O(n^2)
 
     def add_text(self, s):
-        if s and sum(len(t) for t in self.text) < MAX_TEXT:
+        if s and self._len < MAX_TEXT:
+            s = s[: MAX_TEXT - self._len]
             self.text.append(s)
+            self._len += len(s)
 
     def to_json(self):
         text = _clean("\n".join(self.text)[:MAX_TEXT])
@@ -601,7 +604,7 @@ def extract_rtf(data, r):
         if m:
             r.meta[name] = m.group(1).strip()
     # Drop pictures/binary blobs, then control words and groups
-    s = re.sub(r"\{\\\*?\\(?:pict|object|bin|fonttbl|colortbl|stylesheet|info|themedata|colorschememapping|datastore|xmlnstbl|listtable|listoverridetable|rsidtbl|generator)[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", " ", s)
+    s = re.sub(r"\{(?:\\\*)?\\(?:pict|object|bin|fonttbl|colortbl|stylesheet|info|themedata|colorschememapping|datastore|xmlnstbl|listtable|listoverridetable|rsidtbl|generator)[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", " ", s)
     s = re.sub(r"\\'([0-9a-fA-F]{2})", lambda m: bytes.fromhex(m.group(1)).decode("cp1252", "ignore"), s)
     s = re.sub(r"\\u(-?\d+)\??", lambda m: chr(int(m.group(1)) % 65536), s)
     s = re.sub(r"\\(?:par|line|row|cell)\b ?", "\n", s)
@@ -749,10 +752,17 @@ def _csv_to_lines(s):
         return None
     header = rows[0]
     lines = [", ".join(header)]
+    # Prose with a comma in it is not a table: need consistent column counts.
+    widths = [len(x) for x in rows[:20] if x]
+    if sum(w == len(header) for w in widths) < max(2, len(widths) * 0.6):
+        return None
     for row in rows[1:20000]:
         for h, v in zip(header, row):
             if v.strip():
                 lines.append(f"{h.strip()}: {v.strip()}" if h.strip() and len(h) < 40 else v)
+        for v in row[len(header):]:  # surplus fields beyond the header are kept, not dropped
+            if v.strip():
+                lines.append(v.strip())
     return "\n".join(lines)
 
 
@@ -778,20 +788,25 @@ def extract_zip(data, r, depth=0):
             if info.file_size <= 5_000_000:
                 r.add_text(f"--- {name} ---\n" + z.read(name, cap=5_000_000).decode("utf-8", "ignore"))
         elif depth == 0 and low.endswith((".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".pdf", ".docm", ".xlsm")) and info.file_size <= 20_000_000:
-            inner = z.read(name)
-            sub = Result(sniff(inner))
+            sub = None
             try:
+                inner = z.read(name)
+                sub = Result(sniff(inner))
                 dispatch(inner, sub, depth=1)
             except Unsafe as exc:
                 r.flags.append(f"unsafe_member:{exc}")
                 continue
+            except Exception as exc:  # noqa: BLE001 - one corrupt member must not hide the rest of the archive
+                r.flags.append(f"member_error:{name[:80]}")
+                r.errors.append(f"{name[:80]}: {type(exc).__name__}")
+                if sub is None or not sub.text:
+                    continue
             r.add_text(f"--- {name} ---\n" + "\n".join(sub.text))
             for k, v in sub.meta.items():
                 r.meta.setdefault(f"{name}:{k}"[:120], v)
             r.people += sub.people
             r.links += sub.links
             r.flags += [f"member:{f}" for f in sub.flags]
-    r.flags += z.flags
 
 
 # --------------------------------------------------------------------------- #
@@ -873,7 +888,9 @@ def main(path):
             r.errors.append(f"refused: {exc}")
         except Exception as exc:  # noqa: BLE001 - hostile input; report, never crash
             r.errors.append(f"{type(exc).__name__}: {str(exc)[:120]}")
-    sys.stdout.write(json.dumps(r.to_json(), ensure_ascii=False))
+    # Bytes, not text: the console code page (cp1252 on Windows) can't encode
+    # most non-Latin text and the parent decodes UTF-8.
+    sys.stdout.buffer.write(json.dumps(r.to_json(), ensure_ascii=False).encode("utf-8", "replace"))
 
 
 if __name__ == "__main__":

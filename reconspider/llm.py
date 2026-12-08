@@ -8,7 +8,6 @@ Supports OpenAI-compatible /v1/chat/completions and Ollama /api/generate.
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
-from urllib import error as urlerror
 from urllib import request as urlrequest
 from urllib.parse import urlparse
 
@@ -40,6 +39,8 @@ def _ask(url, model, prompt, timeout):
     req = urlrequest.Request(url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST")
     with urlrequest.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8", "ignore"))
+    if not isinstance(data, dict):
+        return None, f"unexpected reply: {str(data)[:40]}"
     if "/api/generate" in url:
         answer = str(data.get("response", ""))
     else:
@@ -77,7 +78,7 @@ def triage(findings, endpoint, model, timeout=6.0, max_checks=0, validate_all=Fa
     def run(f):
         try:
             v, raw = _ask(url, model, _prompt(f), timeout)
-        except (urlerror.URLError, OSError, ValueError, TimeoutError) as exc:
+        except Exception as exc:  # noqa: BLE001 - fail-open: a bad endpoint/reply must never lose the run
             v, raw = None, f"error: {exc}"
         if debug:
             print(f"[LLM] {f['rule']} {f['value'][:60]!r} -> {raw.strip()[:40]!r}")

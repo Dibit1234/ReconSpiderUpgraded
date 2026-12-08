@@ -33,14 +33,42 @@ class RequestDecorator:
         self.cookie = settings.get("RS_COOKIE") or ""
         self.proxy = settings.get("RS_PROXY") or ""
 
+        self.crawler = None
+
     @classmethod
     def from_crawler(cls, crawler):
-        return cls(crawler.settings)
+        mw = cls(crawler.settings)
+        mw.crawler = crawler
+        return mw
+
+    def _same_site(self, request, spider):
+        """Only the target's own site gets the user's cookie and -H headers.
+
+        Off-site redirects, CDN/S3 downloads (--files-any-host) and sitemaps
+        on other hosts must never receive a session cookie or bearer token.
+        """
+        spider = spider or getattr(self.crawler, "spider", None)
+        scope = getattr(spider, "scope", None)
+        if scope is None:
+            return False
+        from .detect import registrable_domain
+
+        try:
+            host = (urlparse(request.url).hostname or "").lower()
+        except ValueError:
+            return False
+        return host in scope.page_hosts or registrable_domain(host) == scope.site
 
     def process_request(self, request, spider=None):
         request.headers["User-Agent"] = random.choice(UA_POOL) if self.random_ua else self.ua
         request.headers.setdefault("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
         request.headers.setdefault("Accept-Language", "en-US,en;q=0.9")
+        if (self.headers or self.cookie) and not self._same_site(request, spider):
+            for k in list(self.headers) + (["Cookie"] if self.cookie else []):
+                request.headers.pop(k, None)
+            if self.proxy:
+                request.meta["proxy"] = self.proxy
+            return None
         for k, v in self.headers.items():
             request.headers[k] = v
         if self.cookie:
@@ -77,20 +105,23 @@ def normalize_target(raw):
 
 
 def load_targets(args, merge=True):
-    raw = list(args.targets or [])
-    for path in args.list or []:
-        fh = sys.stdin if path == "-" else open(path, encoding="utf-8")
-        with fh:
-            raw.extend(fh.read().splitlines())
-    if "-" in raw:
-        raw.remove("-")
-        raw.extend(sys.stdin.read().splitlines())
     """Return [(primary_url, scheme_assumed, [extra seed urls])].
 
     URLs on the same host (ignoring www.) and port become ONE target with
     several seed pages, so a list of 30 landing pages on one site is crawled
     once and each finding is reported once.
     """
+    raw = [t for t in (args.targets or []) if t != "-"]
+    want_stdin = "-" in (args.targets or []) or "-" in (args.list or [])
+    for path in args.list or []:
+        if path == "-":
+            continue
+        # utf-8-sig: lists saved by Notepad/PowerShell often start with a BOM,
+        # which would otherwise make the first target invalid.
+        with open(path, encoding="utf-8-sig", errors="replace") as fh:
+            raw.extend(fh.read().splitlines())
+    if want_stdin:  # read stdin once even if '-' was given twice
+        raw.extend(sys.stdin.read().splitlines())
     groups, order = {}, []
     for r in raw:
         nt = normalize_target(r)
@@ -121,11 +152,39 @@ def load_targets(args, merge=True):
 # --------------------------------------------------------------------------- #
 
 
+CMD = "python ReconSpiderUpgraded.py"
+
+EXAMPLES = [
+    ("Light", "quick look: a few pages, no extra requests, done in ~2 min",
+     f"{CMD} example.com --max-pages 50 --max-depth 2 --max-time 120"),
+    ("Medium", "normal scan: full default crawl plus exposed-file/API probes",
+     f"{CMD} https://example.com --probe -o recon-example"),
+    ("Full", "everything: target list, subdomains, sourcemaps, documents and images",
+     f"{CMD} -l targets.txt -p 4 --probe --probe-sourcemaps --include-subdomains --files --files-images --max-pages 1000 --max-time 1800"),
+]
+
+
+def examples_text(enabled=False):
+    lines = ["examples:"]
+    for name, what, cmd in EXAMPLES:
+        lines.append(f"  {color(name, 'bold', enabled)} - {what}")
+        lines.append(f"    {cmd}")
+    lines.append("")
+    lines.append("  Authenticated / through Burp: add -H 'Authorization: Bearer ...' --cookie 'session=...' --proxy http://127.0.0.1:8080")
+    lines.append("  Results go to ./recon-<timestamp>/ (summary.json, report.md, findings.jsonl). Only scan targets you are authorised to test.")
+    return "\n".join(lines)
+
+
+class HelpFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescriptionHelpFormatter):
+    """Show defaults and keep the examples epilog's line breaks."""
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="ReconSpiderUpgraded",
         description="Crawl one or more web targets and report client-side secrets, credentials, tokens, internal IPs and emails.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=HelpFormatter,
+        epilog=examples_text(),
     )
     p.add_argument("targets", nargs="*", help="Target URLs or hosts (https:// assumed). Use - to read from stdin.")
     p.add_argument("-l", "--list", action="append", metavar="FILE", help="File with one target per line (# comments allowed). Repeatable. '-' = stdin.")
@@ -207,14 +266,44 @@ def build_parser():
 # --------------------------------------------------------------------------- #
 
 
+def quick_help(parser):
+    """What a bare `ReconSpiderUpgraded.py` prints: one-line usage plus examples."""
+    tty = sys.stdout.isatty()
+    print(color(f"{APP_NAME} v{APP_VERSION}", "bold", tty), "- find exposed secrets, credentials, tokens, internal IPs and emails in web targets")
+    print()
+    print(f"usage: {CMD} [options] TARGET [TARGET ...]   |   -l targets.txt   |   - (read stdin)")
+    print()
+    print(examples_text(tty))
+    print()
+    print("Run with -h for every option.")
+
+
+def _safe_console():
+    # Windows consoles/redirects using cp1252 can't print '≤' or non-ASCII
+    # findings; replace what can't be encoded instead of crashing mid-run.
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
 def main(argv=None):
+    _safe_console()
     parser = build_parser()
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if not argv:
+        quick_help(parser)
+        return 0
     args = parser.parse_args(argv)
     if args.llm and not args.llm_model:
         parser.error("--llm-model is required when --llm is provided")
-    targets = load_targets(args, merge=not args.no_merge_hosts)
+    try:
+        targets = load_targets(args, merge=not args.no_merge_hosts)
+    except OSError as exc:
+        parser.error(f"can't read target list: {exc}")
     if not targets:
-        parser.error("no targets given (positional, -l FILE, or - for stdin)")
+        parser.error(f"no targets given (positional, -l FILE, or - for stdin)\n\n{examples_text()}")
 
     headers = {}
     for h in args.header:
@@ -224,8 +313,10 @@ def main(argv=None):
         headers[k.strip()] = v.strip()
     ignore = list(args.ignore)
     if args.ignore_file:
-        with open(args.ignore_file, encoding="utf-8") as fh:
-            ignore += [ln.strip() for ln in fh if ln.strip() and not ln.startswith("#")]
+        if not os.path.isfile(args.ignore_file):
+            parser.error(f"--ignore-file not found: {args.ignore_file}")
+        with open(args.ignore_file, encoding="utf-8-sig") as fh:
+            ignore += [ln.strip() for ln in fh if ln.strip() and not ln.strip().startswith("#")]
     for rx in ignore:
         try:
             re.compile(rx)
@@ -247,7 +338,7 @@ def main(argv=None):
         entropy=args.entropy, signatures=args.signatures, ignore_patterns=ignore, suppress_values=suppress,
         redact=args.redact, include_urls=args.include_urls, include_comments=args.include_comments,
         files=args.files, files_images=args.files_images, max_files=max(0, args.max_files), max_images=max(0, args.max_images),
-        max_file_bytes=max(1000, args.max_file_bytes), files_any_host=args.files_any_host, files_root=out_dir,
+        max_file_bytes=max(1000, args.max_file_bytes), files_any_host=args.files_any_host, files_root=os.path.abspath(out_dir),
     )
     if args.files_images and not args.files:
         opts.files = False  # images only
@@ -273,7 +364,9 @@ def run(targets, opts, args, headers, out_dir):
         "USER_AGENT": args.user_agent or DEFAULT_UA,
         "ROBOTSTXT_OBEY": False,
         "COOKIES_ENABLED": True,
-        "CONCURRENT_REQUESTS": max(1, args.concurrency) * max(1, args.parallel),
+        # Per crawler (= per target): -c is the cap for each target, also across
+        # its subdomains/CDN hosts. Was c*parallel per target.
+        "CONCURRENT_REQUESTS": max(1, args.concurrency),
         "CONCURRENT_REQUESTS_PER_DOMAIN": max(1, args.concurrency),
         "DOWNLOAD_DELAY": args.delay,
         "RANDOMIZE_DOWNLOAD_DELAY": True,
@@ -330,7 +423,7 @@ def run(targets, opts, args, headers, out_dir):
     from twisted.internet import defer, reactor, task
 
     sem = defer.DeferredSemaphore(max(1, args.parallel))
-    state = {"stopping": False, "active": [], "done": 0, "results": []}
+    state = {"stopping": False, "active": [], "done": 0, "results": [], "raw": {}}
 
     if tty:
         print(color(f"{APP_NAME} v{APP_VERSION}", "bold"), f"| {len(targets)} target(s) | parallel={args.parallel} c={args.concurrency} "
@@ -362,6 +455,8 @@ def run(targets, opts, args, headers, out_dir):
 
     def write_done(spider, reason):
         res = target_result(spider, opts, reason)
+        if args.llm:
+            state["raw"][spider.target] = list(spider.findings.values())
         write_target(out_dir, res)
         state["results"].append(res)
         s = res["summary"]["by_severity"]
@@ -420,7 +515,11 @@ def run(targets, opts, args, headers, out_dir):
         act = [s for s in state["active"] if s is not None]
         parts = [f"{urlparse(s.target).hostname}:{s.stats['pages_fetched']}p/{s.stats['assets_fetched']}a/{len(s.findings)}f" for s in act[:4]]
         line = f"  {state['done']}/{len(targets)} done | {int(time.time() - started)}s | " + "  ".join(parts)
-        sys.stdout.write("\r\033[2K" + line[: os.get_terminal_size().columns - 1])
+        try:
+            width = os.get_terminal_size().columns
+        except OSError:
+            width = 120
+        sys.stdout.write("\r\033[2K" + line[: width - 1])
         sys.stdout.flush()
 
     ticker = task.LoopingCall(progress)
@@ -460,16 +559,23 @@ def run(targets, opts, args, headers, out_dir):
         from .llm import triage
 
         print(f"LLM triage via {args.llm} ({args.llm_model}) ...")
-        for res in results:
-            kept, st = triage(res["findings"], args.llm, args.llm_model, args.llm_timeout, args.llm_max_checks, args.llm_validate_all, args.llm_debug)
-            res["findings"] = kept
-            res["llm"] = st
-            from .output import counts
+        from .output import counts
 
+        for res in results:
+            # Triage the real values: with --redact, res["findings"] are masked
+            # ("****") and the LLM would wrongly reject them.
+            raw = state["raw"].get(res["target"], [])
+            try:
+                kept, st = triage(raw, args.llm, args.llm_model, args.llm_timeout, args.llm_max_checks, args.llm_validate_all, args.llm_debug)
+            except Exception as exc:  # noqa: BLE001 - never lose the scan results over triage
+                print(f"  {res['target']}: LLM triage failed ({exc}); findings kept unfiltered", file=sys.stderr)
+                continue
+            res["findings"] = prepare(kept, opts.redact)
+            res["llm"] = st
             by_sev, by_cat = counts(kept)
             res["summary"] = {"by_severity": by_sev, "by_category": by_cat, "total": len(kept)}
             write_target(out_dir, res)
-            print(f"  {res['target']}: checked={st['checked']} kept={st['yes']} dropped={st['no']} errors={st['errors']}")
+            print(f"  {res['target']}: checked={st['checked']} confirmed={st['yes']} dropped={st['no']} errors={st['errors']} kept={len(kept)}")
 
     from .domains import inventory, lookalike_findings
 

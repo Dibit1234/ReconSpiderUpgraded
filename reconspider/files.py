@@ -139,15 +139,29 @@ def _limits():  # runs in the child before exec (POSIX only)
 
 
 def _sandbox_kwargs(workdir):
-    kw = {"cwd": workdir, "env": {"PATH": os.defpath, "LANG": "C.UTF-8", "PYTHONIOENCODING": "utf-8"}, "stdin": subprocess.DEVNULL}
+    env = {"PATH": os.defpath, "LANG": "C.UTF-8", "PYTHONIOENCODING": "utf-8"}
+    if os.name == "nt":
+        # Windows programs (notably the Perl-based exiftool.exe) need these to start.
+        for k in ("SYSTEMROOT", "TEMP", "TMP"):
+            if os.environ.get(k):
+                env[k] = os.environ[k]
+    kw = {"cwd": workdir, "env": env, "stdin": subprocess.DEVNULL}
     if os.name == "posix":
         kw["preexec_fn"] = _limits
     return kw
 
 
+def _pathkey(p):
+    return os.path.normcase(os.path.abspath(p))
+
+
 def run_extract(path, workdir, timeout=60):
+    # The child runs in a temp cwd, so a relative path (the default output dir
+    # is relative) would not resolve there. -X utf8: -I ignores PYTHONIOENCODING,
+    # and a cp1252 stdout on Windows would mangle or crash on non-Latin text.
+    path = os.path.abspath(path)
     try:
-        p = subprocess.run([sys.executable, "-I", EXTRACT_PY, path], capture_output=True, timeout=timeout, **_sandbox_kwargs(workdir))
+        p = subprocess.run([sys.executable, "-I", "-X", "utf8", EXTRACT_PY, path], capture_output=True, timeout=timeout, **_sandbox_kwargs(workdir))
     except subprocess.TimeoutExpired:
         return {"kind": "unknown", "errors": ["extract_timeout"], "text": "", "meta": {}, "links": [], "people": [], "flags": ["extract_timeout"], "members": []}
     if p.returncode != 0 or not p.stdout:
@@ -180,14 +194,16 @@ def run_exiftool(exe, paths, workdir, timeout=180):
         return {}
     out = {}
     for i in range(0, len(paths), 50):
-        batch = paths[i:i + 50]
+        batch = [os.path.abspath(x) for x in paths[i:i + 50]]
         try:
             p = subprocess.run(
                 [exe, "-j", "-G1", "-a", "-n", "-q", "-q", "-m", "-struct", "-charset", "filename=utf8", "-api", "LargeFileSupport=1", *batch],
                 capture_output=True, timeout=timeout, **_sandbox_kwargs(workdir),
             )
             for row in json.loads(p.stdout.decode("utf-8", "ignore") or "[]"):
-                out[row.get("SourceFile")] = row
+                if isinstance(row, dict) and row.get("SourceFile"):
+                    # exiftool reports C:/x/y.jpg on Windows; normalise both sides.
+                    out[_pathkey(row["SourceFile"])] = row
         except (subprocess.TimeoutExpired, ValueError, OSError):
             continue
     return out
@@ -227,7 +243,7 @@ class FileAnalyzer:
                 extracted = list(pool.map(lambda f: run_extract(f["path"], work), files))
             exif = run_exiftool(self.exe, [f["path"] for f in files], work)
         for f, ex in zip(files, extracted):
-            fnd, rec = self._one(f, ex, exif.get(f["path"]) or {}, inv)
+            fnd, rec = self._one(f, ex, exif.get(_pathkey(f["path"])) or {}, inv)
             findings += fnd
             records.append(rec)
         inv = {k: dict(sorted(v.items(), key=lambda kv: -kv[1]["count"])) for k, v in inv.items()}

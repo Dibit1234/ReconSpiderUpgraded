@@ -176,12 +176,23 @@ _CONN_CTX = re.compile(r"(?i)data source\s*=|server\s*=|initial catalog\s*=|prov
 _CONN_PLACEHOLDER = re.compile(r"(?i)^(?:\*+|x+|\{.*\}|\$\(.*\)|\[.*\]|<.*>|%.*%|password|pass|pwd|your.*|changeme|secret|null|none)$")
 
 
+_CODE_EXPR = re.compile(
+    r"^(?:[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+(?:\([^()]*\))?"  # a.b.c / a.b(c)
+    r"|[A-Za-z_$][\w$.]*\([^()]*\)"  # call()
+    r"|(?:this|window|document|process|config|cfg|env|opts|options|settings|props|state)\b.*)\s*;?\s*$"
+)
+
+
 def v_connection_string(value, ctx):
     m = ctx["match"]
     text = ctx["text"]
     window = text[max(0, m.start() - 300) : m.end() + 300]
     v = value.strip()
     if not _CONN_CTX.search(window) or _CONN_PLACEHOLDER.match(v) or len(v) < 3:
+        return None
+    # JS assignments next to host=/server= are code, not connection strings:
+    # "password = form.password.value", "password = getPassword()".
+    if _CODE_EXPR.match(v):
         return None
     return {"reasons": ["connection_string_context"]}
 
@@ -267,7 +278,8 @@ RULES = [
         "azure_sas_url",
         "Azure SAS token URL",
         R(
-            r"(?P<v>https://[\w.-]+\.(?:blob|file|queue|table|dfs)\.core\.windows\.net/[^\s\"'<>]*?"
+            # Bounded host and path: unbounded lazy spans were O(n^2) on long URL runs.
+            r"(?P<v>https://[\w.-]{1,253}\.(?:blob|file|queue|table|dfs)\.core\.windows\.net/[^\s\"'<>]{0,2000}?"
             r"[?&]sig=[A-Za-z0-9%/+=]{30,}[^\s\"'<>]*)"
         ),
         ("sig=",),

@@ -1,5 +1,6 @@
 """Result writers: per-target JSON, combined summary JSON, Markdown report."""
 
+import hashlib
 import json
 import os
 import re
@@ -32,6 +33,9 @@ def prepare(findings, do_redact=False):
         f = dict(f)
         if do_redact and f["category"] not in {"email", "ip", "exposure"}:
             raw = f["value"]
+            # Stable id of the real value: lets redacted findings still be told
+            # apart and merged correctly (all short secrets redact to "****").
+            f["value_id"] = hashlib.sha256(str(raw).encode("utf-8", "replace")).hexdigest()[:16]
             f["value"] = redact(raw)
             if f.get("context"):
                 f["context"] = f["context"].replace(raw, f["value"])
@@ -100,7 +104,7 @@ def merge_across_targets(results, extra=None):
     merged = {}
     for r in results:
         for f in r["findings"]:
-            key = (f["rule"], f["value"])
+            key = (f["rule"], f.get("value_id") or f["value"])
             cur = merged.get(key)
             if cur is None:
                 cur = dict(f, target=r["target"], targets=[r["target"]])
@@ -154,7 +158,14 @@ def write_summary(out_dir, results, started, opts, extra_findings=None, inventor
 
 
 def _md_escape(s):
-    return str(s).replace("|", "\\|").replace("\n", " ")
+    # \r also ends a line in Markdown and would split a table row.
+    return re.sub(r"[\r\n]+", " ", str(s)).replace("|", "\\|")
+
+
+def _md_code(s):
+    """Inline code span that survives backticks inside the value."""
+    s = _md_escape(s)
+    return f"`` {s} ``" if "`" in s else f"`{s}`"
 
 
 def write_markdown(path, summary):
@@ -172,7 +183,7 @@ def write_markdown(path, summary):
             tg = f.get("targets") or [f.get("target", "")]
             tgt = tg[0] + (f" (+{len(tg) - 1} more)" if len(tg) > 1 else "")
             lines.append(
-                f"| {_md_escape(f['title'])} | `{_md_escape(f['value'][:90])}` | {f['confidence']} | {_md_escape(f['url'][:100])} | {_md_escape(tgt)} |"
+                f"| {_md_escape(f['title'])} | {_md_code(str(f['value'])[:90])} | {f['confidence']} | {_md_escape(f['url'][:100])} | {_md_escape(tgt)} |"
             )
     inv = summary.get("inventory") or {}
     docs = inv.get("documents") or {}
