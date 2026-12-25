@@ -35,6 +35,7 @@ class RequestDecorator:
         self.proxy = settings.get("RS_PROXY") or ""
 
         self.crawler = None
+        self.waiting = False
 
     @classmethod
     def from_crawler(cls, crawler):
@@ -77,6 +78,28 @@ class RequestDecorator:
         if self.proxy:
             request.meta["proxy"] = self.proxy
         return None
+
+    def process_response(self, request, response, spider=None):
+        """A server that says when to come back gets that time, for the whole crawl."""
+        after = response.headers.get("Retry-After", b"")
+        tries = request.meta.get("rs_waited", 0)
+        if response.status < 429 or not after.isdigit() or int(after) > 120 or tries >= 3:
+            return response
+        engine = getattr(self.crawler, "engine", None)
+        if engine and not self.waiting:
+            from twisted.internet import reactor
+
+            self.waiting = True
+            engine.pause()
+
+            def resume():
+                self.waiting = False
+                engine.unpause()
+
+            reactor.callLater(int(after) + 1, resume)
+        again = request.replace(dont_filter=True)
+        again.meta["rs_waited"] = tries + 1
+        return again
 
 
 # --------------------------------------------------------------------------- #
@@ -469,7 +492,7 @@ def run(targets, opts, args, headers, out_dir):
 
     tty = sys.stdout.isatty() and not args.quiet
     settings = {
-        "DOWNLOADER_MIDDLEWARES": {"reconspider.cli.RequestDecorator": 390},
+        "DOWNLOADER_MIDDLEWARES": {"reconspider.cli.RequestDecorator": 560},  # sees an answer before the retry middleware (550) does
         "RS_USER_AGENT": args.user_agent,
         "RS_RANDOM_UA": args.random_user_agent,
         "RS_HEADERS": headers,

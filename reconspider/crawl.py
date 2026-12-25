@@ -11,6 +11,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import scrapy
 
+from .calls import find_bases, find_calls
 from .detect import Detector, is_vendor, registrable_domain
 
 
@@ -55,6 +56,11 @@ ASSET_EXT_RE = re.compile(r"(?i)\.(?:m?js|json|map)$")
 UNSAFE_PATH_RE = re.compile(
     r"(?i)/(?:log[-_]?out|sign[-_]?out|logoff|sign_off|signoff|session/destroy|unsubscribe|delete|remove|destroy|deactivate|cancel[-_]?account)(?:/|$|\?|\.)|[?&](?:action|do|op)=(?:logout|delete|remove)"
 )
+# The same for one object, /orders/57/cancel or /cancel/57: a signed-in crawl would do it.
+_ID = r"(?:\d+|[0-9a-fA-F-]{8,})"
+_ACT = (r"(?:cancel|approve|reject|accept|decline|confirm|complete|close|activate|disable|enable|suspend|block|ban|publish|unpublish|archive|restore|"
+        r"trash|reset|revoke|refund|pay|vote|upvote|downvote|like|unlike|follow|unfollow|leave|join|resend|send|retry|run|restart|impersonate|clear|purge)")
+UNSAFE_ACTION_RE = re.compile(rf"(?i)/{_ID}/{_ACT}(?:/|$|\?)|/{_ACT}/{_ID}(?:/|$|\?)|[?&](?:add-to-cart|remove_item|undo_item|(?:action|do|op)={_ACT})(?:=|&|$)")
 SEG_NUM = re.compile(r"^\d+$")
 SEG_ID = re.compile(r"^(?:[0-9a-fA-F]{8,}|[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}|[A-Za-z0-9_-]{22,})$")
 DATE_SEG = re.compile(r"^\d{4}-\d{2}(?:-\d{2})?$")
@@ -369,6 +375,9 @@ class TargetSpider(scrapy.Spider):
         # findings: (rule, value) -> finding
         self.findings = {}
         self.endpoints = set()
+        self.requests = {}  # (method, path) -> {"fields": set, "where": str}
+        self.api_bases = set()
+        self.forms = {}  # (method, action) -> field names
         self.js_files = set()
         self.form_fields = set()
         self.comments = set()
@@ -509,7 +518,7 @@ class TargetSpider(scrapy.Spider):
             # the budget is spent no longer costs seconds of reactor time.
             self.stats["skipped_budget"] += 1
             return None
-        if UNSAFE_PATH_RE.search(url):
+        if UNSAFE_PATH_RE.search(url) or UNSAFE_ACTION_RE.search(url):
             self.stats["skipped_unsafe"] += 1
             return None
         if looks_trap(url):
@@ -639,7 +648,15 @@ class TargetSpider(scrapy.Spider):
             sel = response
             anchors = sel.css("a::attr(href), area::attr(href)").getall()
             frames = sel.css("iframe::attr(src), frame::attr(src)").getall()
-            forms = sel.css("form::attr(action)").getall()
+            forms = []
+            for form in sel.css("form"):
+                method = (form.attrib.get("method") or "get").strip().upper()
+                action = self._join(response, form.attrib.get("action", "").strip())
+                names = form.css("input::attr(name), textarea::attr(name), select::attr(name), button::attr(name)").getall()
+                if len(self.forms) < 1000:
+                    self.forms.setdefault((method, action), set()).update(names)
+                if method == "GET":  # what a form posts to is not opened
+                    forms.append(form.attrib.get("action", ""))
             link_rel = sel.xpath("//link[@href]")
             scripts = sel.css("script::attr(src)").getall()
             images = sel.css("img::attr(src), img::attr(data-src), img::attr(srcset), source::attr(srcset), meta[property='og:image']::attr(content)").getall() if self.o.files_images else []
@@ -814,11 +831,18 @@ class TargetSpider(scrapy.Spider):
                 if r:
                     yield r
 
+    def note_calls(self, text, where):
+        self.api_bases.update(find_bases(text))
+        for method, path, fields in find_calls(text):
+            if len(self.requests) < 5000 or (method, path) in self.requests:
+                self.requests.setdefault((method, path), {"fields": set(), "where": where})["fields"].update(fields)
+
     def discover_in_js(self, text, base_url):
         out = []
         base = urlparse(base_url)
         origin = f"{base.scheme}://{base.netloc}"
         new_endpoints = []
+        self.note_calls(text, base_url)
         if len(self.endpoints) < 3000:
             for m in ENDPOINT_RE.finditer(text):
                 ep = m.group(1)[:300]
@@ -1001,6 +1025,7 @@ class TargetSpider(scrapy.Spider):
                 continue
             self.seen_scripts.add(h)
             self.scan(content, f"{map_url}#{name}", "sourcemap")
+            self.note_calls(content, f"{map_url}#{name}")
             for m in ENDPOINT_RE.finditer(content):
                 if len(self.endpoints) >= 3000:
                     break

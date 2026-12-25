@@ -117,7 +117,9 @@ The crawl starts from the given page and expands breadth-first, so the site's se
 - Follows `<script src>` and `modulepreload` scripts, JS/JSON paths referenced inside JS, and same-site page URLs found in JS.
 - Records every subdomain and external host the site references (`discovered_hosts`, `external_hosts` in results).
 - Follows `sourceMappingURL` and `SourceMap` headers, including inline `data:` maps, and scans the original sources with `node_modules` skipped.
-- Skips state-changing links (`/logout`, `/delete`...), binary and media files, and stylesheets.
+- Skips binary and media files, and stylesheets.
+- Opens nothing that changes something, which matters in a signed-in crawl: links that log out, delete, or act on one object (`/orders/57/cancel`, `/approve/12`, `?add-to-cart=3`) are left alone, and so is the address a form posts to.
+- Waits when the server says so: an answer with `Retry-After` (up to two minutes) pauses the whole crawl, and the request is repeated.
 
 ## Speed, deduplication and bounding
 
@@ -138,6 +140,8 @@ Each run writes to `-o DIR` (default `recon-<timestamp>/`):
 - `findings.jsonl`: streamed while crawling.
 - `<target>/results.json`: findings, plus the following:
   - each finding with `rule`, `severity`, `confidence`, `value`, `url`, `source`, `context`, `reasons`, `occurrences` and `locations`;
+  - `requests`: what the scripts send, as method, path and field names, also from minified bundles: ``o.post(`/orders/${e}/notes`,{text:t})`` is `POST /orders/{}/notes` with `text`;
+  - `api_bases` (the addresses scripts put before those paths) and `forms` with their method, action and fields;
   - discovered API endpoints and JS files;
   - crawl stats;
   - `filtered_candidates`, which records why candidates were rejected (useful for tuning).
