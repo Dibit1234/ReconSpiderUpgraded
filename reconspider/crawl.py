@@ -233,6 +233,10 @@ cookiebot.com usercentrics.eu trustarc.com typekit.net adobedtm.com youtube.com 
 """.split())
 
 
+# A built file, such as app-3f9c2ab1.js. Other names in a bundle are often modules inside it, not files on the server.
+BUILT_JS_RE = re.compile(r"[.~_-][0-9A-Za-z_-]*\d[0-9A-Za-z_-]*(?:\.chunk|\.bundle|\.min)?\.m?js$")
+
+
 def sha1(data):
     if isinstance(data, str):
         data = data.encode("utf-8", "ignore")
@@ -562,14 +566,15 @@ class TargetSpider(scrapy.Spider):
         return scrapy.Request(url, callback=self.parse_page, errback=self.on_error, priority=prio, meta={"download_maxsize": self.o.max_text_bytes})
 
     @_never_raise
-    def asset_request(self, url, kind, callback=None, priority=50):
+    def asset_request(self, url, kind, callback=None, priority=50, named=False):
+        """named: the site itself loads exactly this file; other hosts are asked for nothing else but built files."""
         url = url.split("#", 1)[0]
         p = urlparse(url)
         if p.scheme not in {"http", "https"}:
             return None
         headers = None
         if not self.scope.asset_ok(p.hostname):
-            if p.hostname not in self.script_hosts or kind not in {"js", "map"}:
+            if p.hostname not in self.script_hosts or kind not in {"js", "map"} or not named and ("node_modules" in p.path or not BUILT_JS_RE.search(p.path)):
                 return None
             # What the visitor's browser sends for a script of the page.
             headers = {"Referer": self.target, "Sec-Fetch-Dest": "script", "Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Site": "cross-site"}
@@ -725,7 +730,7 @@ class TargetSpider(scrapy.Spider):
             self.note_host(url, "script")
             self.note_script_host(url)
             self.js_files.add(url)
-            r = self.asset_request(url, "js")
+            r = self.asset_request(url, "js", named=True)
             if r:
                 yield r
         for el in link_rel:
@@ -735,7 +740,7 @@ class TargetSpider(scrapy.Spider):
             if "modulepreload" in rel or ("preload" in rel and as_ == "script"):
                 self.note_script_host(href)
                 self.js_files.add(href)
-                r = self.asset_request(href, "js")
+                r = self.asset_request(href, "js", named=True)
             elif "manifest" in rel:
                 r = self.asset_request(href, "json")
             elif "stylesheet" in rel or "icon" in rel or "preconnect" in rel or "dns-prefetch" in rel or "font" in as_:
@@ -852,7 +857,7 @@ class TargetSpider(scrapy.Spider):
                 if smap.startswith("data:"):
                     yield from self._inline_sourcemap(smap, response.url)
                 else:
-                    r = self.asset_request(safe_urljoin(response.url, smap), "map", priority=40)
+                    r = self.asset_request(safe_urljoin(response.url, smap), "map", priority=40, named=True)
                     if r:
                         yield r
             elif self.o.probe_sourcemaps and kind == "js" and not is_vendor(response.url):

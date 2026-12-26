@@ -62,7 +62,7 @@ def test_scripts_on_a_cdn(tmp_path):
             self.send_response(200)
             self.send_header("Content-Type", "application/javascript")
             self.end_headers()
-            self.wfile.write(b'o.post("/api/loans",{amount:e});const c="/api/config",d="/guide.pdf";')
+            self.wfile.write(b'o.post("/api/loans",{amount:e});const c="/api/config",d="/guide.pdf";e("./node_modules/axios/lib/axios.js");e("./src/shared.js");import("./view-3f9c2ab1.js")')
 
         def log_message(self, *a):
             pass
@@ -83,7 +83,7 @@ def test_scripts_on_a_cdn(tmp_path):
     subprocess.run([sys.executable, os.path.join(ROOT, "ReconSpiderUpgraded.py"), start, "-o", str(tmp_path), "-q", "--no-seed", "--probe", "--files", "--cookie", "session=secret", "-H", "Authorization: Bearer secret"],
                    stdout=subprocess.DEVNULL, timeout=90, check=True)
     cdn.shutdown(), site.shutdown()
-    assert {p for p, _ in seen} <= {"/app.js", "/app.js.map"} and seen
+    assert {p for p, _ in seen} == {"/app.js", "/view-3f9c2ab1.js"}
     for _, headers in seen:
         assert headers["Referer"] == start and "secret" not in str(headers)
     (result,) = [json.load(open(os.path.join(d, "results.json"), encoding="utf-8")) for d, _, files in os.walk(tmp_path) if "results.json" in files]
