@@ -219,6 +219,20 @@ DS_STORE_ENTRY_RE = re.compile(
 )
 
 
+# Widgets, analytics and public libraries: their scripts say nothing about the site.
+THIRD_PARTY_SCRIPTS = frozenset("""
+google.com googleapis.com gstatic.com googletagmanager.com google-analytics.com googlesyndication.com doubleclick.net recaptcha.net
+cloudflare.com cloudflareinsights.com cdnjs.com jsdelivr.net unpkg.com jquery.com bootstrapcdn.com fontawesome.com hcaptcha.com
+facebook.net facebook.com twitter.com linkedin.com licdn.com tiktok.com pinterest.com snap.com bing.com clarity.ms yandex.ru
+hotjar.com segment.com segment.io mixpanel.com amplitude.com heap-api.com heapanalytics.com fullstory.com optimizely.com
+newrelic.com nr-data.net datadoghq-browser-agent.com sentry-cdn.com sentry.io logrocket.io bugsnag.com rollbar.com
+intercom.io intercomcdn.com zdassets.com zendesk.com freshchat.com freshmarketer.com fw-cdn.com drift.com crisp.chat tawk.to
+snapengage.com hubspot.com hs-scripts.com hs-analytics.net marketo.net pendo.io walkme.com userpilot.io appcues.com
+stripe.com paypal.com paypalobjects.com braintreegateway.com plaid.com adyen.com socure.com onetrust.com cookielaw.org
+cookiebot.com usercentrics.eu trustarc.com typekit.net adobedtm.com youtube.com vimeo.com wistia.com
+""".split())
+
+
 def sha1(data):
     if isinstance(data, str):
         data = data.encode("utf-8", "ignore")
@@ -379,6 +393,7 @@ class TargetSpider(scrapy.Spider):
         self.api_bases = set()
         self.forms = {}  # (method, action) -> field names
         self.js_files = set()
+        self.script_hosts = set()  # other hosts the site itself loads scripts from, such as its CDN
         self.form_fields = set()
         self.comments = set()
         self.crawled_urls = []
@@ -550,8 +565,14 @@ class TargetSpider(scrapy.Spider):
     def asset_request(self, url, kind, callback=None, priority=50):
         url = url.split("#", 1)[0]
         p = urlparse(url)
-        if p.scheme not in {"http", "https"} or not self.scope.asset_ok(p.hostname):
+        if p.scheme not in {"http", "https"}:
             return None
+        headers = None
+        if not self.scope.asset_ok(p.hostname):
+            if p.hostname not in self.script_hosts or kind not in {"js", "map"}:
+                return None
+            # What the visitor's browser sends for a script of the page.
+            headers = {"Referer": self.target, "Sec-Fetch-Dest": "script", "Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Site": "cross-site"}
         key = asset_key(url)
         if key in self.seen_assets:
             return None
@@ -563,7 +584,13 @@ class TargetSpider(scrapy.Spider):
         maxsize = self.o.max_map_bytes if kind == "map" else self.o.max_asset_bytes
         cb = callback or (self.parse_sourcemap if kind == "map" else self.parse_asset)
         # Assets don't consume crawl depth.
-        return scrapy.Request(url, callback=cb, errback=self.on_error, priority=priority, cb_kwargs={"kind": kind}, meta={"download_maxsize": maxsize, "depth": 0})
+        return scrapy.Request(url, headers=headers, callback=cb, errback=self.on_error, priority=priority, cb_kwargs={"kind": kind},
+                              meta={"download_maxsize": maxsize, "depth": 0, "allow_offsite": headers is not None})
+
+    def note_script_host(self, url):
+        host = urlparse(url).hostname or ""
+        if registrable_domain(host) not in THIRD_PARTY_SCRIPTS and not is_vendor(url):
+            self.script_hosts.add(host)
 
     # ---------------------------------------------------------------- pages
     def parse_page(self, response):
@@ -696,6 +723,7 @@ class TargetSpider(scrapy.Spider):
         for src in scripts:
             url = self._join(response, src.strip())
             self.note_host(url, "script")
+            self.note_script_host(url)
             self.js_files.add(url)
             r = self.asset_request(url, "js")
             if r:
@@ -705,6 +733,7 @@ class TargetSpider(scrapy.Spider):
             href = self._join(response, el.attrib.get("href", "").strip())
             as_ = (el.attrib.get("as") or "").lower()
             if "modulepreload" in rel or ("preload" in rel and as_ == "script"):
+                self.note_script_host(href)
                 self.js_files.add(href)
                 r = self.asset_request(href, "js")
             elif "manifest" in rel:

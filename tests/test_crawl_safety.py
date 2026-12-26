@@ -50,3 +50,41 @@ def test_crawl(tmp_path):
     assert [(r["method"], r["path"], r["fields"]) for r in result["requests"]] == [("GET", "/orders/export", ["format"]), ("POST", "/orders/{}/notes", ["text", "visible"])]
     assert result["api_bases"] == ["/backend"]
     assert {(f["method"], tuple(f["fields"])) for f in result["forms"]} == {("POST", ("email",)), ("GET", ("q",))}
+
+
+def test_scripts_on_a_cdn(tmp_path):
+    """The site's own CDN is read like by a browser: scripts only, without the session."""
+    seen = []
+
+    class Cdn(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.path, dict(self.headers)))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript")
+            self.end_headers()
+            self.wfile.write(b'o.post("/api/loans",{amount:e});const c="/api/config",d="/guide.pdf";')
+
+        def log_message(self, *a):
+            pass
+
+    cdn = ThreadingHTTPServer(("127.0.0.2", 0), Cdn)
+
+    class Site(Cdn):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(f'<script src="http://127.0.0.2:{cdn.server_port}/app.js"></script>'.encode())
+
+    site = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    for s in (cdn, site):
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+    start = f"http://127.0.0.1:{site.server_port}/"
+    subprocess.run([sys.executable, os.path.join(ROOT, "ReconSpiderUpgraded.py"), start, "-o", str(tmp_path), "-q", "--no-seed", "--probe", "--files", "--cookie", "session=secret", "-H", "Authorization: Bearer secret"],
+                   stdout=subprocess.DEVNULL, timeout=90, check=True)
+    cdn.shutdown(), site.shutdown()
+    assert {p for p, _ in seen} <= {"/app.js", "/app.js.map"} and seen
+    for _, headers in seen:
+        assert headers["Referer"] == start and "secret" not in str(headers)
+    (result,) = [json.load(open(os.path.join(d, "results.json"), encoding="utf-8")) for d, _, files in os.walk(tmp_path) if "results.json" in files]
+    assert ("POST", "/api/loans") in [(r["method"], r["path"]) for r in result["requests"]]
