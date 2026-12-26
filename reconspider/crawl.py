@@ -930,6 +930,9 @@ class TargetSpider(scrapy.Spider):
                 url = origin + path
             elif path.startswith("static/") and "/_next/" in base.path:
                 url = origin + "/_next/" + path
+            elif base.path.rsplit("/", 1)[0].endswith("/" + path.split("/", 1)[0]):
+                # Vite: a script in assets/ names its chunks from the root of the build, "assets/x.js"
+                url = safe_urljoin(base_url, "../" + path)
             else:
                 url = safe_urljoin(base_url, path)
             kind = "map" if path.endswith(".map") else "json" if path.endswith(".json") else "js"
